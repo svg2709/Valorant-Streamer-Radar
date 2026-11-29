@@ -36,6 +36,7 @@ import {
   resolveEntryTier,
 } from './utils/validation';
 import { RadarIcon } from './components/RadarIcon';
+import { TrayAlertIcon } from './components/TrayAlertIcon';
 import { DesktopWindow } from './components/DesktopWindow';
 import { StreamerModal } from './components/StreamerModal';
 import { MatchTrayLab } from './components/MatchTrayLab';
@@ -86,6 +87,11 @@ function nowHms(): string {
   return [d.getHours(), d.getMinutes(), d.getSeconds()]
     .map((n) => String(n).padStart(2, '0'))
     .join(':');
+}
+
+function isHighConfidenceMatch(entry: StreamerEntry): boolean {
+  const tier = resolveEntryTier(entry);
+  return tier === 'Confirmed' || (tier === 'Probable' && (entry.confidence ?? 0) >= 80);
 }
 
 export default function App() {
@@ -214,6 +220,7 @@ export default function App() {
   const [prefillRec, setPrefillRec] = useState<RecommendedStreamer | null>(null);
   const [inlineToast, setInlineToast] = useState<string | null>(null);
   const [winRtToastEntry, setWinRtToastEntry] = useState<StreamerEntry | null>(null);
+  const [trayAlertEntry, setTrayAlertEntry] = useState<StreamerEntry | null>(null);
   const [logs, setLogs] = useState<LogLineEntry[]>([
     {
       id: 'boot-1',
@@ -231,6 +238,7 @@ export default function App() {
 
   const toastTimerRef = useRef<number | null>(null);
   const winRtTimerRef = useRef<number | null>(null);
+  const trayAlertTimerRef = useRef<number | null>(null);
   const scanTimersRef = useRef<number[]>([]);
 
   useEffect(() => {
@@ -269,6 +277,7 @@ export default function App() {
     return () => {
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
       if (winRtTimerRef.current) window.clearTimeout(winRtTimerRef.current);
+      if (trayAlertTimerRef.current) window.clearTimeout(trayAlertTimerRef.current);
       scanTimersRef.current.forEach((id) => window.clearTimeout(id));
     };
   }, []);
@@ -295,6 +304,23 @@ export default function App() {
     setWinRtToastEntry(entry);
     if (winRtTimerRef.current) window.clearTimeout(winRtTimerRef.current);
     winRtTimerRef.current = window.setTimeout(() => setWinRtToastEntry(null), 8000);
+  }, []);
+
+  const clearTrayAlert = useCallback(() => {
+    setTrayAlertEntry(null);
+    if (trayAlertTimerRef.current) {
+      window.clearTimeout(trayAlertTimerRef.current);
+      trayAlertTimerRef.current = null;
+    }
+  }, []);
+
+  const triggerTrayAlert = useCallback((entry: StreamerEntry) => {
+    setTrayAlertEntry(entry);
+    if (trayAlertTimerRef.current) window.clearTimeout(trayAlertTimerRef.current);
+    trayAlertTimerRef.current = window.setTimeout(() => {
+      setTrayAlertEntry(null);
+      trayAlertTimerRef.current = null;
+    }, 20000);
   }, []);
 
   const effectiveRegion = resolveEffectiveRegion(config, detectedRegion);
@@ -608,6 +634,14 @@ export default function App() {
           );
           if (notifiable) {
             showWinRtToast(notifiable);
+            const highConfidence = foundEntries.find(isHighConfidenceMatch);
+            if (highConfidence) {
+              triggerTrayAlert(highConfidence);
+              pushLog(
+                'hit',
+                `TRAY ALERT: Pulsing system tray icon for high-confidence match ${highConfidence.channel} (${highConfidence.platform})`
+              );
+            }
             showInlineToast(
               `Found ${foundEntries.length} match(es) on ${regionForScan.shortLabel}${partySkipped > 0 ? ` (${partySkipped} party skipped)` : ''} — top URL copied!`
             );
@@ -640,6 +674,7 @@ export default function App() {
       pushLog,
       showInlineToast,
       showWinRtToast,
+      triggerTrayAlert,
     ]
   );
 
@@ -769,6 +804,9 @@ export default function App() {
         confidence_tier: 'Confirmed' as const,
       };
     showWinRtToast(sample);
+    if (isHighConfidenceMatch(sample)) {
+      triggerTrayAlert(sample);
+    }
   };
 
   const viewBreadcrumbs: Record<StudioView, string> = {
@@ -795,6 +833,7 @@ export default function App() {
             customDirectory={customDirectory}
             communityDirectory={communityDirectory}
             toastMessage={inlineToast}
+            trayAlertEntry={trayAlertEntry}
             onTriggerManualScan={() => runSimulatedScan('Manual')}
             onOpenAddModal={(entry) => {
               setPrefillRec(null);
@@ -820,7 +859,10 @@ export default function App() {
               setWindowVisible(false);
               pushLog('log', 'Window close intercepted -> hidden to system tray.');
             }}
-            onRestoreFromTray={() => setWindowVisible(true)}
+            onRestoreFromTray={() => {
+              setWindowVisible(true);
+              clearTrayAlert();
+            }}
           />
         </div>
 
@@ -996,48 +1038,108 @@ export default function App() {
 
         <main className="mx-auto w-full max-w-[1320px] flex-1 p-6">
           {studioView === 'simulator' && (
-            <DesktopWindow
-              visible={windowVisible}
-              activeTab={desktopTab}
-              onChangeTab={setDesktopTab}
-              status={status}
-              isScanning={isScanning}
-              isSyncingDirectory={isSyncingDirectory}
-              valorantRunning={valorantRunning}
-              detectedRegion={detectedRegion}
-              config={config}
-              history={history}
-              lastScannedMatch={lastScannedMatch}
-              customDirectory={customDirectory}
-              communityDirectory={communityDirectory}
-              toastMessage={inlineToast}
-              onTriggerManualScan={() => runSimulatedScan('Manual')}
-              onOpenAddModal={(entry) => {
-                setPrefillRec(null);
-                setEditingEntry(entry ?? null);
-                setModalOpen(true);
-              }}
-              onOpenAddFromRecommendation={(rec) => {
-                setEditingEntry(null);
-                setPrefillRec(rec);
-                setModalOpen(true);
-              }}
-              onDeleteCustomEntry={handleDeleteCustomEntry}
-              onSyncDirectory={handleSyncDirectory}
-              onClearHistory={() => {
-                setHistory([]);
-                showInlineToast('Cleared streamer_history.json');
-              }}
-              onCopyLink={handleCopyLink}
-              onWatchStream={handleWatchStream}
-              onSaveConfig={handleSaveConfig}
-              onToggleRecommendationsImmediate={handleToggleRecommendationsImmediate}
-              onHideToTray={() => {
-                setWindowVisible(false);
-                pushLog('log', 'Window close intercepted -> hidden to system tray.');
-              }}
-              onRestoreFromTray={() => setWindowVisible(true)}
-            />
+            <div className="space-y-3">
+              <DesktopWindow
+                visible={windowVisible}
+                activeTab={desktopTab}
+                onChangeTab={setDesktopTab}
+                status={status}
+                isScanning={isScanning}
+                isSyncingDirectory={isSyncingDirectory}
+                valorantRunning={valorantRunning}
+                detectedRegion={detectedRegion}
+                config={config}
+                history={history}
+                lastScannedMatch={lastScannedMatch}
+                customDirectory={customDirectory}
+                communityDirectory={communityDirectory}
+                toastMessage={inlineToast}
+                trayAlertEntry={trayAlertEntry}
+                onTriggerManualScan={() => runSimulatedScan('Manual')}
+                onOpenAddModal={(entry) => {
+                  setPrefillRec(null);
+                  setEditingEntry(entry ?? null);
+                  setModalOpen(true);
+                }}
+                onOpenAddFromRecommendation={(rec) => {
+                  setEditingEntry(null);
+                  setPrefillRec(rec);
+                  setModalOpen(true);
+                }}
+                onDeleteCustomEntry={handleDeleteCustomEntry}
+                onSyncDirectory={handleSyncDirectory}
+                onClearHistory={() => {
+                  setHistory([]);
+                  showInlineToast('Cleared streamer_history.json');
+                }}
+                onCopyLink={handleCopyLink}
+                onWatchStream={handleWatchStream}
+                onSaveConfig={handleSaveConfig}
+                onToggleRecommendationsImmediate={handleToggleRecommendationsImmediate}
+                onHideToTray={() => {
+                  setWindowVisible(false);
+                  pushLog('log', 'Window close intercepted -> hidden to system tray.');
+                }}
+                onRestoreFromTray={() => {
+                  setWindowVisible(true);
+                  clearTrayAlert();
+                }}
+              />
+
+              {/* Compact simulated Windows System Tray corner so tray ping/glow is immediately visible */}
+              <div className="flex items-center justify-between gap-4 rounded-lg border border-[#1F1F26] bg-[#0B0B0E] px-4 py-2">
+                <div className="min-w-0 text-xs text-[#8E95A5]">
+                  {trayAlertEntry ? (
+                    <span className="inline-flex items-center gap-2 truncate">
+                      <span className="font-medium text-[#FFF5FA]">Windows System Tray</span>
+                      <span className="text-[#1F1F26]">/</span>
+                      <span className="truncate text-[#FFA6D2]">
+                        High-confidence match: {trayAlertEntry.channel} ({trayAlertEntry.platform})
+                      </span>
+                    </span>
+                  ) : (
+                    <span>
+                      Windows System Tray ·{' '}
+                      <span className="text-[#5A6275]">
+                        Subtle ping &amp; glow activates when a new high-confidence streamer is found
+                      </span>
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex shrink-0 items-center gap-2.5">
+                  {trayAlertEntry && (
+                    <button
+                      type="button"
+                      onClick={clearTrayAlert}
+                      className="text-[11px] font-medium text-[#8E95A5] transition-colors hover:text-[#FFF5FA] whitespace-nowrap"
+                    >
+                      Clear Alert
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWindowVisible(true);
+                      setDesktopTab('history');
+                      clearTrayAlert();
+                    }}
+                    title={
+                      trayAlertEntry
+                        ? `New high-confidence match: ${trayAlertEntry.channel} (${trayAlertEntry.platform}) — Click to view`
+                        : 'Valorant Streamer Radar System Tray Icon'
+                    }
+                    className={`rounded border p-1 transition-colors ${
+                      trayAlertEntry
+                        ? 'border-[#FF5CA8]/80 bg-[#140A12]'
+                        : 'border-[#1F1F26] bg-[#000000] hover:border-[#FF5CA8]'
+                    }`}
+                  >
+                    <TrayAlertIcon size={18} alertActive={Boolean(trayAlertEntry)} />
+                  </button>
+                </div>
+              </div>
+            </div>
           )}
 
           {studioView === 'lab' && (
@@ -1052,6 +1154,7 @@ export default function App() {
               skipPartyMembers={config.skip_party_members}
               effectiveRegion={effectiveRegion}
               logs={logs}
+              trayAlertEntry={trayAlertEntry}
               onToggleValorant={() => {
                 setValorantRunning((prev) => {
                   const next = !prev;
@@ -1073,11 +1176,13 @@ export default function App() {
               onOpenWindowFromTray={() => {
                 setWindowVisible(true);
                 setStudioView('simulator');
+                clearTrayAlert();
               }}
               onHideWindowToTray={() => {
                 setWindowVisible(false);
                 showInlineToast('Window hidden to Windows system tray');
               }}
+              onClearTrayAlert={clearTrayAlert}
               onClearLogs={() => setLogs([])}
             />
           )}

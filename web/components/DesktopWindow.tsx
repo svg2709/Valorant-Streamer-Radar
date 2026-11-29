@@ -59,6 +59,7 @@ import {
   resolveEntryTier,
 } from '../utils/validation';
 import { RadarIcon } from './RadarIcon';
+import { TrayAlertIcon } from './TrayAlertIcon';
 
 interface DesktopWindowProps {
   visible: boolean;
@@ -75,6 +76,7 @@ interface DesktopWindowProps {
   customDirectory: DirectoryStreamer[];
   communityDirectory: DirectoryStreamer[];
   toastMessage: string | null;
+  trayAlertEntry?: StreamerEntry | null;
   onTriggerManualScan: () => void;
   onOpenAddModal: (editEntry?: DirectoryStreamer) => void;
   onOpenAddFromRecommendation: (rec: RecommendedStreamer) => void;
@@ -215,6 +217,7 @@ export const DesktopWindow: React.FC<DesktopWindowProps> = ({
   customDirectory,
   communityDirectory,
   toastMessage,
+  trayAlertEntry = null,
   onTriggerManualScan,
   onOpenAddModal,
   onOpenAddFromRecommendation,
@@ -819,10 +822,18 @@ export const DesktopWindow: React.FC<DesktopWindowProps> = ({
   if (!visible) {
     return (
       <div className="flex min-h-[540px] flex-col items-center justify-center rounded-lg border border-dashed border-[#1F1F26] bg-[#000000] px-6 py-16 text-center">
-        <RadarIcon size={40} />
+        <TrayAlertIcon size={40} alertActive={Boolean(trayAlertEntry)} />
         <h3 className="mt-4 text-base font-semibold text-[#FFF5FA]">
           Window Hidden in Windows System Tray
         </h3>
+        {trayAlertEntry && (
+          <p className="mt-1.5 text-xs font-medium text-[#FFA6D2]">
+            New high-confidence match: {trayAlertEntry.channel} · {trayAlertEntry.platform}
+            {typeof trayAlertEntry.confidence === 'number'
+              ? ` (${trayAlertEntry.confidence}%)`
+              : ''}
+          </p>
+        )}
         <p className="mt-1.5 max-w-md text-xs leading-relaxed text-[#8E95A5]">
           Closing the custom title bar intercepts the close event and sets{' '}
           <span className="font-mono text-[#F4F4F6]">WINDOW_VISIBLE = false</span>.

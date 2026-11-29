@@ -3,12 +3,18 @@
 All notable changes to **Valorant Streamer Radar** are documented in this file.
 GitHub Releases automatically pull the matching version notes from this file.
 
+## [1.2.13] - 2026-11-29
+
+### Added
+- **Subtle Tray Icon Ping & Glow on High-Confidence Matches:** When a new high-confidence streamer match (`Confirmed`, or `Probable` at `80%+` confidence) is detected after a match, the system tray icon now plays a subtle pink-to-pearl radar ping and ambient glow pulse (via pre-rendered 32x32 glow/ping icon frames in the native Windows system tray and GPU-composited CSS ping/glow animations in the web simulator with `prefers-reduced-motion` support). Clicking the tray icon to open the window immediately acknowledges the alert and returns the tray icon to its resting state with zero idle CPU usage.
+
 ## [1.2.12] - 2026-11-26
 
 ### Added
 - **Latest Match Scan Review Window (Latest Match Only):** Clicking the **LATEST MATCH** header bar in History now opens an AMOLED Black **Latest Match Scan Review** window showing a per-player breakdown of how the app checked every lobby member (Directory lookup, IGN filter, YouTube/Twitch/Kick ML heuristic checks, Match Chat plugs, Party Guard skips, and Hidden/Streamer Mode names) with `All / Detected / No Match / Skipped` filter tabs. Scan traces are stored strictly on `last_match.json` for your latest match only (never bloating previous history).
 
 ### Fixed
+- **Match-End `"i am live"` & `@handle` Chat Detection:** Fixed post-match chat detection missing players who announced `"i am live"` with an `@name` (with or without spaces, punctuation, or an explicit `yt`/`twitch`/`kick` word) or split their plug across multiple spammed messages (`"i am live"` followed by `"@name"`). Chat-plugged `@handles` are now verified live across YouTube, Twitch, and Kick in parallel, in-match chat polls every 2 seconds (plus `ares-postgame` rooms and `pid` PUUID fallback), and captured match chat is retained until the next match begins so manual **Check Last Match** re-scans don't lose it.
 - **Click Outside Modal to Close:** Clicking the dimmed empty space behind modal windows (**Add / Edit Streamer** and **Latest Match Scan Review**) or pressing `Esc` now cleanly closes the modal while preventing accidental clicks on panels behind it.
 
 ## [1.2.11] - 2026-11-26

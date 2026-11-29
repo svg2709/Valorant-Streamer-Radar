@@ -15,10 +15,11 @@ import {
   LogLineEntry,
   ServerRegionInfo,
   SimMatchScenario,
+  StreamerEntry,
   getServerRegionInfo,
 } from '../types/radar';
 import { extractChatStreamPlug } from '../utils/validation';
-import { RadarIcon } from './RadarIcon';
+import { TrayAlertIcon } from './TrayAlertIcon';
 
 interface MatchTrayLabProps {
   scenarios: SimMatchScenario[];
@@ -31,6 +32,7 @@ interface MatchTrayLabProps {
   skipPartyMembers: boolean;
   effectiveRegion: ServerRegionInfo;
   logs: LogLineEntry[];
+  trayAlertEntry: StreamerEntry | null;
   onToggleValorant: () => void;
   onSimulateEnterMatch: () => void;
   onSimulateEndMatch: () => void;
@@ -38,6 +40,7 @@ interface MatchTrayLabProps {
   onPreviewToast: () => void;
   onOpenWindowFromTray: () => void;
   onHideWindowToTray: () => void;
+  onClearTrayAlert: () => void;
   onClearLogs: () => void;
 }
 
@@ -68,6 +71,7 @@ export const MatchTrayLab: React.FC<MatchTrayLabProps> = ({
   skipPartyMembers,
   effectiveRegion,
   logs,
+  trayAlertEntry,
   onToggleValorant,
   onSimulateEnterMatch,
   onSimulateEndMatch,
@@ -75,6 +79,7 @@ export const MatchTrayLab: React.FC<MatchTrayLabProps> = ({
   onPreviewToast,
   onOpenWindowFromTray,
   onHideWindowToTray,
+  onClearTrayAlert,
   onClearLogs,
 }) => {
   const [trayMenuOpen, setTrayMenuOpen] = useState(false);
@@ -434,14 +439,32 @@ export const MatchTrayLab: React.FC<MatchTrayLabProps> = ({
               )}
 
               {/* Simulated Windows 11 Taskbar Corner */}
-              <div className="flex items-center justify-between rounded-md border border-[#1F1F26] bg-[#000000] px-4 py-2.5">
-                <div className="text-[11px] text-[#8E95A5]">
-                  Active Server:{' '}
-                  <span className="font-mono text-[#2DD4BF]">
-                    {effectiveRegion.shortLabel}
-                  </span>
+              <div className="flex items-center justify-between gap-2 rounded-md border border-[#1F1F26] bg-[#000000] px-4 py-2.5">
+                <div className="min-w-0 text-[11px] text-[#8E95A5]">
+                  {trayAlertEntry ? (
+                    <span className="inline-flex items-center gap-1.5 truncate text-[#FFF5FA]">
+                      <span className="truncate font-medium text-[#FFA6D2]">
+                        Live match: {trayAlertEntry.channel}
+                      </span>
+                      <span className="text-[#5A6275]">·</span>
+                      <button
+                        type="button"
+                        onClick={onClearTrayAlert}
+                        className="shrink-0 text-[11px] text-[#8E95A5] underline-offset-2 hover:text-white hover:underline"
+                      >
+                        Clear
+                      </button>
+                    </span>
+                  ) : (
+                    <>
+                      Active Server:{' '}
+                      <span className="font-mono text-[#2DD4BF]">
+                        {effectiveRegion.shortLabel}
+                      </span>
+                    </>
+                  )}
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex shrink-0 items-center gap-2">
                   <button
                     type="button"
                     onClick={() => setTrayMenuOpen((prev) => !prev)}
@@ -464,15 +487,23 @@ export const MatchTrayLab: React.FC<MatchTrayLabProps> = ({
                       e.preventDefault();
                       setTrayMenuOpen((prev) => !prev);
                     }}
-                    title="Valorant Streamer Radar (Left-click: open window, Right-click: menu)"
-                    className="rounded border border-[#1F1F26] bg-[#0B0B0E] p-1 transition-colors hover:border-[#FF5CA8]"
+                    title={
+                      trayAlertEntry
+                        ? `New high-confidence match: ${trayAlertEntry.channel} (${trayAlertEntry.platform}) — Click to open`
+                        : 'Valorant Streamer Radar (Left-click: open window, Right-click: menu)'
+                    }
+                    className={`rounded border p-1 transition-colors ${
+                      trayAlertEntry
+                        ? 'border-[#FF5CA8]/80 bg-[#140A12]'
+                        : 'border-[#1F1F26] bg-[#0B0B0E] hover:border-[#FF5CA8]'
+                    }`}
                   >
-                    <RadarIcon size={18} />
+                    <TrayAlertIcon size={18} alertActive={Boolean(trayAlertEntry)} />
                   </button>
                   <button
                     type="button"
                     onClick={() => setTrayMenuOpen((prev) => !prev)}
-                    className="rounded border border-[#1F1F26] bg-[#121216] px-2.5 py-1 text-[11px] font-medium text-[#F4F4F6] hover:bg-[#1A1A20]"
+                    className="rounded border border-[#1F1F26] bg-[#121216] px-2.5 py-1 text-[11px] font-medium text-[#F4F4F6] hover:bg-[#1A1A20] whitespace-nowrap"
                   >
                     Tray Menu
                   </button>

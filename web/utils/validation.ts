@@ -300,7 +300,12 @@ const CHAT_STOP_WORDS = new Set([
   'link', 'here', 'now', 'guys', 'bro', 'pls', 'please', 'check', 'watch',
   'sub', 'follow', 'search', 'find', 'look', 'youtube', 'twitch', 'kick',
   'ttv', 'com', 'www', 'http', 'https', 'results', 'shorts', 'playlist',
-  'videos', 'featured', 'about', 'streams',
+  'videos', 'featured', 'about', 'streams', 'everyone', 'all', 'team',
+  'gmail', 'yahoo', 'outlook',
+  'jett', 'reyna', 'sage', 'omen', 'sova', 'raze', 'cypher', 'killjoy',
+  'viper', 'brimstone', 'phoenix', 'breach', 'skye', 'yoru', 'astra',
+  'kayo', 'chamber', 'neon', 'fade', 'harbor', 'gekko', 'deadlock',
+  'iso', 'clove', 'vyse', 'tejo', 'waylay',
 ]);
 
 function handleFromStreamUrl(platform: Platform, url: string): string | null {
@@ -385,46 +390,68 @@ export function extractChatStreamPlug(
     }
   }
 
-  // 3. Live self-promo intent ("im live on yt", "streaming on twitch @handle")
+  // 3. Live self-promo intent ("i am live @name", "im live on yt", "streaming on twitch @handle")
+  const lower = trimmed.toLowerCase();
+  const isNegatedOrQuestion =
+    /(?:not live|not streaming|dont stream|don't stream|fake ttv|fake yt|stop promoting|no promo|stream\s*sniping|are (?:you|u) live|r u live|(?:you|u) live\?|is (?:he|she) live|who(?:'?s| is) live)/i.test(
+      lower
+    ) || (lower.endsWith('?') && !lower.includes('same name') && !lower.includes('check my'));
+
   const hasLiveIntent =
-    /\b(?:live|streaming|stream|watch|tune\s+in|sub|subscribe|follow|check\s+(?:out\s+)?my|going\s+live|im\s+live|i'm\s+live)\b/i.test(
+    !isNegatedOrQuestion &&
+    /\b(?:live|streaming|stream|watch|tune\s+in|sub|subscribe|follow|check\s+(?:out\s+)?my|going\s+live|i\s+am\s+live|iam\s+live|im\s+live|i'm\s+live|i\s+am\s+streaming|im\s+streaming|i'm\s+streaming)\b/i.test(
       trimmed
     );
+
   if (hasLiveIntent) {
     let platform: Platform | null = null;
     if (/\b(?:yt|youtube)\b/i.test(trimmed)) platform = 'YouTube';
     else if (/\b(?:ttv|twitch)\b/i.test(trimmed)) platform = 'Twitch';
     else if (/\bkick\b/i.test(trimmed)) platform = 'Kick';
 
-    if (platform) {
-      const atMatch = trimmed.match(/(?:^|\s)@([a-z0-9._-]{3,30})\b/i);
-      if (atMatch?.[1] && !CHAT_STOP_WORDS.has(atMatch[1].toLowerCase())) {
-        const handle = atMatch[1].replace(/^[.-]+|[.-]+$/g, '');
-        const url =
-          platform === 'YouTube'
-            ? `https://www.youtube.com/@${handle}`
-            : platform === 'Twitch'
-            ? `https://www.twitch.tv/${handle}`
-            : `https://kick.com/${handle}`;
-        return {
-          platform,
-          url,
-          channel: handle,
-          matchType: 'shorthand',
-          rawMessage: trimmed,
-        };
-      }
+    const atMatch = trimmed.match(/(?:^|[\s([,:;\-/!|])@\s*([a-z0-9._-]{3,30})/i);
+    const rawHandle = atMatch?.[1]?.replace(/^[.-]+|[.-]+$/g, '') ?? '';
+    const validHandle =
+      rawHandle.length >= 3 &&
+      !/\.(?:com|net|org|in|co)$/i.test(rawHandle) &&
+      !CHAT_STOP_WORDS.has(rawHandle.toLowerCase())
+        ? rawHandle
+        : null;
 
+    if (validHandle) {
+      const targetPlatform: Platform = platform ?? 'YouTube';
+      const url =
+        targetPlatform === 'YouTube'
+          ? `https://www.youtube.com/@${validHandle}`
+          : targetPlatform === 'Twitch'
+          ? `https://www.twitch.tv/${validHandle}`
+          : `https://kick.com/${validHandle}`;
+      return {
+        platform: targetPlatform,
+        url,
+        channel: validHandle,
+        matchType: 'shorthand',
+        rawMessage: trimmed,
+      };
+    }
+
+    const isFirstPersonLive =
+      /(?:i am live|iam live|im live|i'm live|am live|i am streaming|im streaming|i'm streaming|going live|live rn|live right now|live now|live hu|live hoon|watch my stream|check my stream|come watch)/i.test(
+        lower
+      );
+
+    if (platform || isFirstPersonLive) {
+      const targetPlatform: Platform = platform ?? 'YouTube';
       const searchUrl =
-        platform === 'YouTube'
+        targetPlatform === 'YouTube'
           ? `https://www.youtube.com/results?search_query=${encodeURIComponent(
               `${cleanedSender} Valorant`
             )}&sp=EgJAAQ%3D%3D`
-          : platform === 'Twitch'
+          : targetPlatform === 'Twitch'
           ? `https://www.twitch.tv/search?term=${encodeURIComponent(cleanedSender)}`
           : `https://kick.com/search?query=${encodeURIComponent(cleanedSender)}`;
       return {
-        platform,
+        platform: targetPlatform,
         url: searchUrl,
         channel: cleanedSender,
         matchType: 'live-mention',

@@ -2104,23 +2104,30 @@ export const DesktopWindow: React.FC<DesktopWindowProps> = ({
                             </li>
                             <li>
                               Open the left sidebar &rarr; <strong className="text-white">APIs &amp; Services</strong> &rarr; <strong className="text-white">Library</strong>, search{' '}
-                              <span className="font-mono text-white">YouTube Data API v3</span>, click it, and press <strong className="text-white">Enable</strong>.
+                              <span className="font-mono text-white">YouTube Data API v3</span>, click it, and press <strong className="text-white">Enable</strong> (must be enabled first so it appears in step 6).
                             </li>
                             <li>
                               Go to <strong className="text-white">APIs &amp; Services</strong> &rarr; <strong className="text-white">Credentials</strong> &rarr;{' '}
-                              <strong className="text-white">+ CREATE CREDENTIALS</strong> &rarr; <strong className="text-white">API key</strong>.
+                              <strong className="text-white">+ CREATE CREDENTIALS</strong> &rarr; <strong className="text-white">API key</strong> (opens the <strong className="text-white">Create API key</strong> panel).
                             </li>
                             <li>
-                              <em>(Recommended)</em> Click <strong className="text-white">Edit API key</strong> &rarr; under <strong className="text-white">API restrictions</strong> choose{' '}
-                              <strong className="text-white">Restrict key</strong> &rarr; select <span className="font-mono text-white">YouTube Data API v3</span> &rarr; Save.
+                              Under <strong className="text-white">Name</strong>, enter a unique name (e.g. <span className="font-mono text-white">API key 1</span> or <span className="font-mono text-white">Valorant-Radar</span>).
                             </li>
                             <li>
-                              Copy the <span className="font-mono text-white">AIza...</span> key, paste it above, click <strong className="text-white">Test Key</strong>, then click{' '}
+                              Under <strong className="text-white">APIs that can be accessed using this key</strong>, open <strong className="text-white">Select API restrictions</strong> and choose{' '}
+                              <span className="font-mono text-white">YouTube Data API v3</span> (confirm <strong className="text-white">Selected APIs</strong> lists <span className="font-mono text-white">YouTube Data API v3</span>).
+                            </li>
+                            <li>
+                              Under <strong className="text-white">Application restrictions</strong>, keep <strong className="text-white">None</strong> selected (required so the local desktop app can call the API), then click{' '}
+                              <strong className="text-white">Create</strong>.
+                            </li>
+                            <li>
+                              Copy the generated <span className="font-mono text-white">AIza...</span> key, paste it above, click <strong className="text-white">Test Key</strong>, then click{' '}
                               <strong className="text-white">Save Settings</strong> below.
                             </li>
                           </ol>
                           <p className="mt-1.5 text-[11.5px] text-[#8E95A5]">
-                            Tip: If Test Key says the API is not enabled yet, wait 1–2 minutes after pressing Enable and test again.
+                            Tip: If <span className="font-mono text-[#D8DCE6]">YouTube Data API v3</span> does not show in the dropdown or Test Key says it is not enabled, enable it in the API Library first, wait 1–2 minutes, and retry.
                           </p>
                         </div>
 

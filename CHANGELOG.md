@@ -8,6 +8,12 @@ GitHub Releases automatically pull the matching version notes from this file.
 ### Added
 - **Subtle Tray Icon Ping & Glow on High-Confidence Matches:** When a new high-confidence streamer match (`Confirmed`, or `Probable` at `80%+` confidence) is detected after a match, the system tray icon now plays a subtle pink-to-pearl radar ping and ambient glow pulse (via pre-rendered 32x32 glow/ping icon frames in the native Windows system tray and GPU-composited CSS ping/glow animations in the web simulator with `prefers-reduced-motion` support). Clicking the tray icon to open the window immediately acknowledges the alert and returns the tray icon to its resting state with zero idle CPU usage.
 
+### Improved
+- **Higher Post-Match Streamer Detection & Accuracy (Still 100% Post-Match & ToS-Safe):**
+  - **Direct YouTube `/@handle/live` Probing + `@handle` Scoring:** Probes `youtube.com/@<handle>/live` in parallel with expanded live search (top 20 results) and scores both channel display names and canonical `/@handle` URLs so smaller YouTube streamers buried in search or using a different display title are caught.
+  - **Expanded Single-Request Twitch & Parallel Kick Lookups:** Expands Twitch's single batched query from 4 to 8 high-yield logins (adding underscored, Riot-tag joined, `_val`, `fps`, and `live` variants), checks up to 4 Kick slugs in parallel, and catches streamers whose Twitch/Kick category briefly lags on `Just Chatting` when their live title indicates VALORANT.
+  - **Smarter Constraints, Clan-Tag Stripping & Context Promotion:** Strips bracketed/pipe clan tags (`[SEN]`, `ORG |`) and decorative symbols (`★`, `ツ`, `メ`), allows 3-character handles when paired with an explicit `#TTV`/`#YT`/`#KICK` signal, catches directory streamers who changed their `#TAG` (capped at `Probable`), loosens fuzzy/containment similarity gates safely, and promotes unknown-region exact matches to `Probable` when corroborated by post-match context (matching platform tag, Agent, or Map) while still hard-rejecting cross-region mismatches and watch-party/rerun broadcasts.
+
 ## [1.2.12] - 2026-11-26
 
 ### Added

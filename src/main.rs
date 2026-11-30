@@ -1402,17 +1402,11 @@ fn is_generic_ign(norm: &str) -> bool {
     GENERIC.contains(&norm)
 }
 
-fn looks_like_valorant_stream(title: &str, channel: &str) -> bool {
-    let combined = format!("{title} {channel}").to_ascii_lowercase();
-    const VAL_HINTS: &[&str] = &[
-        "valorant", "valo", "val", "radiant", "immortal", "ascendant", "diamond", "platinum", "plat",
-        "premier", "ranked", "comp", "unrated", "swiftplay", "scrims", "5stack", "5 stack", "rr",
-        "ascent", "bind", "haven", "split", "icebox", "breeze", "fracture", "pearl", "lotus", "sunset",
-        "abyss", "corrode", "summit", "jett", "reyna", "clove", "omen", "sova", "cypher", "chamber",
-        "raze", "iso", "vyse", "tejo", "waylay", "neon", "yoru", "sage", "viper", "fade", "gekko",
-        "deadlock", "breach", "skye", "phoenix", "astra", "harbor", "killjoy", "brimstone", "kayo",
-    ];
-    VAL_HINTS.iter().any(|k| has_ascii_word(&combined, k))
+/// Returns true when "valorant" is mentioned somewhere in the stream metadata
+/// (title, tags, description, category/game name, or channel name).
+fn stream_mentions_valorant(stream_text: &str, channel: &str) -> bool {
+    stream_text.to_ascii_lowercase().contains("valorant")
+        || channel.to_ascii_lowercase().contains("valorant")
 }
 
 // ============================================================================
@@ -1960,11 +1954,8 @@ fn non_gameplay_stream_risk(title: &str, channel: &str, game_confirmed: bool) ->
         risk += 0.45;
     }
 
-    // If category wasn't verified as VALORANT and title explicitly advertises another game without Valorant, reject.
-    if !game_confirmed
-        && !has_ascii_word(&title_low, "valorant")
-        && !has_ascii_word(&title_low, "valo")
-    {
+    // If neither category nor stream text mentions Valorant and title explicitly advertises another game, reject.
+    if !game_confirmed && !stream_mentions_valorant(title, channel) {
         const OTHER_GAMES: &[&str] = &[
             "cs2",
             "counter-strike",
@@ -2119,7 +2110,8 @@ fn score_heuristic_candidate_full(
         (None, None) => return None,
     };
 
-    if !game_confirmed && !looks_like_valorant_stream(title, channel) {
+    let mentions_val = stream_mentions_valorant(title, channel);
+    if !game_confirmed && !mentions_val {
         return None;
     }
 
@@ -2128,15 +2120,10 @@ fn score_heuristic_candidate_full(
         return None;
     }
 
-    let title_low = title.to_ascii_lowercase();
-    let title_mentions_val =
-        has_ascii_word(&title_low, "valorant") || has_ascii_word(&title_low, "valo");
     let game_signal = if game_confirmed {
         1.0
-    } else if title_mentions_val {
-        0.70
     } else {
-        0.42
+        0.88
     };
 
     let (context_align, context_note) = compute_context_alignment(platform, title, ctx);
@@ -2200,7 +2187,7 @@ fn score_heuristic_candidate_full(
             // 2. Otherwise allow exact/core/leet OR strong fuzzy/containment handles (>=0.80, len>=5)
             //    playing Valorant to surface cleanly as Unverified (capped <=58/62) without false toasts.
             let strong_context_match = is_exact_like
-                && (game_confirmed || title_mentions_val)
+                && (game_confirmed || mentions_val)
                 && context_align >= 0.40;
             let strong_handle_for_unknown =
                 is_exact_like || (sim.composite >= 0.80 && sim.min_core_len >= 5);
@@ -2285,6 +2272,8 @@ fn score_heuristic_candidate_full(
     let mut parts = vec![name_desc];
     if game_confirmed {
         parts.push("VALORANT live".to_string());
+    } else {
+        parts.push("VALORANT mentioned".to_string());
     }
     if let Some(cn) = context_note {
         parts.push(cn);
@@ -3982,6 +3971,10 @@ static OG_TITLE_REV_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)<meta\s+content=["']([^"']+)["']\s+property=["']og:title["']"#).unwrap());
 static CANON_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"<link rel="canonical" href="([^"]+)""#).unwrap());
+static META_DESC_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)<meta\s+name=["']description["']\s+content=["']([^"']+)["']"#).unwrap());
+static META_KEYWORDS_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)<meta\s+name=["']keywords["']\s+content=["']([^"']+)["']"#).unwrap());
 
 fn strip_decorative_ign_symbols(s: &str) -> String {
     s.trim_matches(|c: char| {
@@ -4800,8 +4793,12 @@ fn is_yt_search_video_live(video: &Value) -> bool {
         .unwrap_or(false)
 }
 
-/// Directory-linked YouTube channel: check its `/live` endpoint directly.
-async fn check_youtube_channel_live(client: &Client, channel_url: &str) -> Option<(String, String)> {
+/// Checks a YouTube channel's `/live` endpoint directly and also extracts description/keywords
+/// from the same HTML so "valorant" mentioned anywhere in stream metadata is recognized.
+async fn check_youtube_channel_live_with_meta(
+    client: &Client,
+    channel_url: &str,
+) -> Option<(String, String, String)> {
     let live_tab = format!("{}/live", strip_query(channel_url).trim_end_matches('/'));
     let html = http_get_text(client, &live_tab).await?;
     let is_live = html.contains(r#""isLive":true"#) || html.contains(r#""isLiveNow":true"#);
@@ -4819,11 +4816,28 @@ async fn check_youtube_channel_live(client: &Client, channel_url: &str) -> Optio
         .captures(&html)
         .map(|c| decode_entities(&c[1]))
         .unwrap_or_else(|| "Live Stream".to_string());
-    Some((title, url))
+    let desc = META_DESC_RE
+        .captures(&html)
+        .map(|c| decode_entities(&c[1]))
+        .unwrap_or_default();
+    let keywords = META_KEYWORDS_RE
+        .captures(&html)
+        .map(|c| decode_entities(&c[1]))
+        .unwrap_or_default();
+    let meta = format!("{desc} {keywords}").trim().to_string();
+    Some((title, url, meta))
+}
+
+/// Directory-linked YouTube channel: check its `/live` endpoint directly.
+async fn check_youtube_channel_live(client: &Client, channel_url: &str) -> Option<(String, String)> {
+    check_youtube_channel_live_with_meta(client, channel_url)
+        .await
+        .map(|(t, u, _)| (t, u))
 }
 
 /// Region-aware multi-candidate YouTube heuristic: runs a direct `/@handle/live` probe in parallel
-/// with YouTube Live Search (scoring both display name and `/@handle` URL) via the embedded ML scorer.
+/// with YouTube Live Search (scoring both display name and `/@handle` URL, plus stream description/tags)
+/// via the embedded ML scorer.
 async fn check_youtube_live_candidates(
     client: &Client,
     game_name: &str,
@@ -4870,9 +4884,9 @@ async fn check_youtube_live_candidates(
     direct_handles.truncate(2);
 
     let query = format!("{cleaned} Valorant");
-    // Tuple: (channel_display, alt_handle, title, url)
+    // Tuple: (channel_display, alt_handle, clean_title, extra_meta, url)
     let search_fut = async {
-        let mut raw_hits: Vec<(String, Option<String>, String, String)> = Vec::new();
+        let mut raw_hits: Vec<(String, Option<String>, String, String, String)> = Vec::new();
         let mut used_api = false;
 
         if !api_key.trim().is_empty() {
@@ -4897,12 +4911,14 @@ async fn check_youtube_live_candidates(
                             for item in items {
                                 let video_id = item["id"]["videoId"].as_str().unwrap_or("");
                                 let title = decode_entities(item["snippet"]["title"].as_str().unwrap_or(""));
+                                let desc = decode_entities(item["snippet"]["description"].as_str().unwrap_or(""));
                                 let channel = decode_entities(item["snippet"]["channelTitle"].as_str().unwrap_or(""));
                                 if !video_id.is_empty() && !channel.is_empty() {
                                     raw_hits.push((
                                         channel,
                                         None,
                                         title,
+                                        desc,
                                         format!("https://www.youtube.com/watch?v={video_id}"),
                                     ));
                                 }
@@ -4941,6 +4957,15 @@ async fn check_youtube_live_candidates(
                                     }
                                     let video_id = video["videoId"].as_str().unwrap_or("");
                                     let title = video["title"]["runs"][0]["text"].as_str().unwrap_or("");
+                                    let snippet = video["detailedMetadataSnippets"][0]["snippetText"]["runs"]
+                                        .as_array()
+                                        .map(|runs| {
+                                            runs.iter()
+                                                .filter_map(|r| r["text"].as_str())
+                                                .collect::<Vec<_>>()
+                                                .join(" ")
+                                        })
+                                        .unwrap_or_default();
                                     let owner_run = &video["ownerText"]["runs"][0];
                                     let channel = owner_run["text"].as_str().unwrap_or("");
                                     let canon_handle = owner_run["navigationEndpoint"]["browseEndpoint"]["canonicalBaseUrl"]
@@ -4954,6 +4979,7 @@ async fn check_youtube_live_candidates(
                                             decode_entities(channel),
                                             canon_handle,
                                             decode_entities(title),
+                                            decode_entities(&snippet),
                                             format!("https://www.youtube.com/watch?v={video_id}"),
                                         ));
                                     }
@@ -4968,11 +4994,11 @@ async fn check_youtube_live_candidates(
     };
 
     let direct_fut = async {
-        let mut hits: Vec<(String, Option<String>, String, String)> = Vec::new();
+        let mut hits: Vec<(String, Option<String>, String, String, String)> = Vec::new();
         for h in &direct_handles {
             let ch_url = format!("https://www.youtube.com/@{h}");
-            if let Some((title, live_url)) = check_youtube_channel_live(client, &ch_url).await {
-                hits.push((format!("@{h}"), Some(h.clone()), title, live_url));
+            if let Some((title, live_url, meta)) = check_youtube_channel_live_with_meta(client, &ch_url).await {
+                hits.push((format!("@{h}"), Some(h.clone()), title, meta, live_url));
                 break;
             }
         }
@@ -4984,16 +5010,21 @@ async fn check_youtube_live_candidates(
 
     let mut seen_urls = HashSet::new();
     let mut scored = Vec::new();
-    for (channel, alt_handle, title, url) in raw_hits {
+    for (channel, alt_handle, title, extra_meta, url) in raw_hits {
         if !seen_urls.insert(url.clone()) {
             continue;
         }
-        if let Some(cand) = score_heuristic_candidate_full(
+        let title_with_meta = if extra_meta.trim().is_empty() {
+            title.clone()
+        } else {
+            format!("{title} {extra_meta}")
+        };
+        if let Some(mut cand) = score_heuristic_candidate_full(
             "YouTube",
             &cleaned,
             &channel,
             alt_handle.as_deref(),
-            &title,
+            &title_with_meta,
             &url,
             None,
             false,
@@ -5001,6 +5032,7 @@ async fn check_youtube_live_candidates(
             region,
             ctx,
         ) {
+            cand.title = title;
             scored.push(cand);
         }
     }
@@ -5070,20 +5102,23 @@ async fn fetch_twitch_stream_meta(
                 if let Ok(data) = resp.json::<Value>().await {
                     if let Some(stream) = data["data"].as_array().and_then(|a| a.first()) {
                         let game = stream["game_name"].as_str().unwrap_or("");
-                        let is_val = game.eq_ignore_ascii_case("VALORANT");
-                        if is_exact_login || is_val {
-                            let display = stream["user_name"].as_str().unwrap_or(login).to_string();
-                            let title = stream["title"].as_str().unwrap_or("Live on Twitch").to_string();
-                            let lang = stream["language"].as_str().unwrap_or("").to_string();
-                            let tags = stream["tags"]
-                                .as_array()
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|v| v.as_str())
-                                        .collect::<Vec<_>>()
-                                        .join(" ")
-                                })
-                                .unwrap_or_default();
+                        let is_val = game.to_ascii_lowercase().contains("valorant");
+                        let display = stream["user_name"].as_str().unwrap_or(login).to_string();
+                        let title = stream["title"].as_str().unwrap_or("Live on Twitch").to_string();
+                        let lang = stream["language"].as_str().unwrap_or("").to_string();
+                        let tags = stream["tags"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            })
+                            .unwrap_or_default();
+                        if is_exact_login
+                            || is_val
+                            || stream_mentions_valorant(&format!("{game} {title} {tags}"), &display)
+                        {
                             return Some((
                                 display,
                                 title,
@@ -5123,23 +5158,26 @@ async fn fetch_twitch_stream_meta(
     let stream = &v["data"]["user"]["stream"];
     if stream.is_object() {
         let game = stream["game"]["name"].as_str().unwrap_or("");
-        let is_val = game.eq_ignore_ascii_case("VALORANT");
-        if is_exact_login || is_val {
-            let display = v["data"]["user"]["displayName"].as_str().unwrap_or(login).to_string();
-            let title = stream["title"].as_str().unwrap_or("Live on Twitch").to_string();
-            let lang = v["data"]["user"]["broadcastSettings"]["language"]
-                .as_str()
-                .unwrap_or("")
-                .to_string();
-            let tags = stream["tags"]
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|t| t["localizedName"].as_str())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
-                .unwrap_or_default();
+        let is_val = game.to_ascii_lowercase().contains("valorant");
+        let display = v["data"]["user"]["displayName"].as_str().unwrap_or(login).to_string();
+        let title = stream["title"].as_str().unwrap_or("Live on Twitch").to_string();
+        let lang = v["data"]["user"]["broadcastSettings"]["language"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        let tags = stream["tags"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|t| t["localizedName"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        if is_exact_login
+            || is_val
+            || stream_mentions_valorant(&format!("{game} {title} {tags}"), &display)
+        {
             return Some((
                 display,
                 title,
@@ -5171,8 +5209,8 @@ async fn check_twitch_live(
 }
 
 /// Batched Twitch live check for up to 8 candidate logins in ONE HTTP request (Helix multi-param
-/// or aliased public GraphQL), returning live VALORANT streams (plus category-lag streams whose
-/// live title explicitly indicates VALORANT).
+/// or aliased public GraphQL). No category restriction: accepts streams in any category as long
+/// as "valorant" is mentioned somewhere in the stream (category, title, tags, or channel).
 async fn fetch_twitch_streams_batch(
     client: &Client,
     logins: &[String],
@@ -5189,14 +5227,11 @@ async fn fetch_twitch_streams_batch(
         return Vec::new();
     }
 
-    let accept_game_or_title = |game: &str, title: &str, display: &str| -> Option<bool> {
-        if game.eq_ignore_ascii_case("VALORANT") {
+    let accept_stream = |game: &str, title: &str, tags: &str, display: &str| -> Option<bool> {
+        if game.to_ascii_lowercase().contains("valorant") {
             return Some(true);
         }
-        let g_low = game.trim().to_ascii_lowercase();
-        if (g_low.is_empty() || g_low == "just chatting" || g_low == "games + demos")
-            && looks_like_valorant_stream(title, display)
-        {
+        if stream_mentions_valorant(&format!("{title} {tags}"), display) {
             return Some(false);
         }
         None
@@ -5225,14 +5260,14 @@ async fn fetch_twitch_streams_batch(
                             }
                             let display = stream["user_name"].as_str().unwrap_or(&login).to_string();
                             let title = stream["title"].as_str().unwrap_or("Live on Twitch").to_string();
-                            let Some(is_val) = accept_game_or_title(game, &title, &display) else {
-                                continue;
-                            };
                             let lang = stream["language"].as_str().unwrap_or("").to_string();
                             let tags = stream["tags"]
                                 .as_array()
                                 .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" "))
                                 .unwrap_or_default();
+                            let Some(is_val) = accept_stream(game, &title, &tags, &display) else {
+                                continue;
+                            };
                             hits.push((display, title, format!("https://www.twitch.tv/{login}"), lang, tags, is_val));
                         }
                     }
@@ -5280,14 +5315,14 @@ async fn fetch_twitch_streams_batch(
         let game = stream["game"]["name"].as_str().unwrap_or("");
         let display = user["displayName"].as_str().unwrap_or(login).to_string();
         let title = stream["title"].as_str().unwrap_or("Live on Twitch").to_string();
-        let Some(is_val) = accept_game_or_title(game, &title, &display) else {
-            continue;
-        };
         let lang = user["broadcastSettings"]["language"].as_str().unwrap_or("").to_string();
         let tags = stream["tags"]
             .as_array()
             .map(|a| a.iter().filter_map(|t| t["localizedName"].as_str()).collect::<Vec<_>>().join(" "))
             .unwrap_or_default();
+        let Some(is_val) = accept_stream(game, &title, &tags, &display) else {
+            continue;
+        };
         hits.push((display, title, format!("https://www.twitch.tv/{login}"), lang, tags, is_val));
     }
     hits
@@ -5527,33 +5562,51 @@ async fn check_kick_live_candidates(
             let title = v["livestream"]["session_title"].as_str().unwrap_or("Live on Kick").to_string();
             let channel = v["user"]["username"].as_str().unwrap_or(&candidate_slug).to_string();
             let lang = v["livestream"]["language"].as_str().map(String::from);
-            let is_val = v["livestream"]["categories"]
+            let cat_names = v["livestream"]["categories"]
                 .as_array()
                 .map(|arr| {
                     arr.iter()
-                        .any(|c| c["name"].as_str().unwrap_or("").eq_ignore_ascii_case("VALORANT"))
+                        .filter_map(|c| c["name"].as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ")
                 })
-                .unwrap_or(false);
+                .unwrap_or_default();
+            let tags = v["livestream"]["tags"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|t| t.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default();
+            let is_val = cat_names.to_ascii_lowercase().contains("valorant");
+            let meta = format!("{cat_names} {tags}").trim().to_string();
             let url = format!("https://kick.com/{candidate_slug}");
-            Some((candidate_slug, channel, title, url, lang, is_val))
+            Some((candidate_slug, channel, title, meta, url, lang, is_val))
         });
     }
 
     let mut out = Vec::new();
     let mut seen_urls = HashSet::new();
     while let Some(res) = set.join_next().await {
-        let Ok(Some((cand_slug, channel, title, url, lang, is_val))) = res else {
+        let Ok(Some((cand_slug, channel, title, meta, url, lang, is_val))) = res else {
             continue;
         };
         if !seen_urls.insert(url.clone()) {
             continue;
         }
-        if let Some(cand) = score_heuristic_candidate_full(
+        let title_with_meta = if meta.is_empty() {
+            title.clone()
+        } else {
+            format!("{title} {meta}")
+        };
+        if let Some(mut cand) = score_heuristic_candidate_full(
             "Kick",
             &cleaned,
             &channel,
             Some(&cand_slug),
-            &title,
+            &title_with_meta,
             &url,
             lang.as_deref(),
             is_val,
@@ -5561,6 +5614,7 @@ async fn check_kick_live_candidates(
             region,
             ctx,
         ) {
+            cand.title = title;
             out.push(cand);
         }
     }
@@ -5658,7 +5712,7 @@ async fn fetch_live_recommendations(
                                     let vid = video["videoId"].as_str().unwrap_or("");
                                     let title = decode_entities(video["title"]["runs"][0]["text"].as_str().unwrap_or(""));
                                     let channel = decode_entities(video["ownerText"]["runs"][0]["text"].as_str().unwrap_or(""));
-                                    if vid.is_empty() || channel.is_empty() || !looks_like_valorant_stream(&title, &channel) {
+                                    if vid.is_empty() || channel.is_empty() || !stream_mentions_valorant(&title, &channel) {
                                         continue;
                                     }
                                     if let Some(z) = detect_text_geo_zone(&format!("{title} {channel}"), None) {
@@ -6381,7 +6435,7 @@ async fn scan_player(
                     stage: "Twitch".to_string(),
                     outcome: "No Match".to_string(),
                     detail: format!(
-                        "Batched [{}] -> offline, not in VALORANT category, or rejected by ML/server filters.",
+                        "Batched [{}] -> offline, no 'valorant' mention in stream, or rejected by ML/server filters.",
                         tw_logins.join(", ")
                     ),
                 });
@@ -6404,7 +6458,7 @@ async fn scan_player(
                     stage: "Kick".to_string(),
                     outcome: "No Match".to_string(),
                     detail: format!(
-                        "Checked Kick slug(s) for '{}' -> offline or no matching live VALORANT stream.",
+                        "Checked Kick slug(s) for '{}' -> offline, no 'valorant' mention in stream, or rejected by ML/server filters.",
                         cleaned
                     ),
                 });
@@ -13233,6 +13287,47 @@ mod tests {
         let (tier, conf, _, _) = evaluate_directory_server_match(&dir_entry, mumbai, match_kind);
         assert_eq!(tier, ConfidenceTier::Probable);
         assert!(conf >= 80 && conf < 90);
+    }
+
+    #[test]
+    fn test_no_category_constraint_requires_valorant_mention() {
+        let mumbai = server_region_by_code("ap-mumbai").expect("mumbai");
+
+        // Any category (game_confirmed = false, e.g. Just Chatting / CS2) passes if "valorant" is mentioned
+        let any_cat_with_val = score_heuristic_candidate_full(
+            "Twitch",
+            "KairoFPS",
+            "KairoFPS",
+            Some("kairofps"),
+            "Just Chatting | chill night games #valorant Mumbai",
+            "https://www.twitch.tv/kairofps",
+            Some("en"),
+            false,
+            false,
+            mumbai,
+            &MatchSignalContext::default(),
+        )
+        .expect("Stream mentioning 'valorant' in non-VALORANT category must be detected");
+        assert_eq!(any_cat_with_val.confidence_tier, "Probable");
+
+        // Non-VALORANT category WITHOUT "valorant" anywhere in title/tags/channel must be rejected
+        let missing_val = score_heuristic_candidate_full(
+            "Twitch",
+            "KairoFPS",
+            "KairoFPS",
+            Some("kairofps"),
+            "Immortal Ranked Grind on Ascent Mumbai Server",
+            "https://www.twitch.tv/kairofps",
+            Some("en"),
+            false,
+            false,
+            mumbai,
+            &MatchSignalContext::default(),
+        );
+        assert!(
+            missing_val.is_none(),
+            "Stream without VALORANT category and without 'valorant' mentioned anywhere must be rejected"
+        );
     }
 }
 

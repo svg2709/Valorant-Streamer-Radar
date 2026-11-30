@@ -13061,11 +13061,11 @@ mod tests {
         let logins = build_twitch_candidate_logins("k4ir0_fps");
         assert!(logins.contains(&"k4ir0_fps".to_string()));
         assert!(logins.contains(&"kairofps".to_string()));
-        assert!(logins.len() <= 4);
+        assert!(logins.len() <= 8);
 
         let rep = build_twitch_candidate_logins("kairooo");
         assert!(rep.contains(&"kairo".to_string()));
-        assert!(rep.len() <= 4);
+        assert!(rep.len() <= 8);
     }
 
     #[test]

@@ -12010,7 +12010,7 @@ impl StreamerApp {
                             .fill(BTN_SECONDARY)
                             .stroke(Stroke::new(1.0, ACCENT_PINK))
                             .corner_radius(CornerRadius::same(6))
-                            .min_size(vec2(168.0, 30.0)),
+                            .min_size(egui::vec2(168.0, 30.0)),
                         );
                         if test_btn.clicked() {
                             show_test_toast(self.cfg_draft.use_custom_toast_app_id);

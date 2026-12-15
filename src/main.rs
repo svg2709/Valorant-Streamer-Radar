@@ -41,7 +41,7 @@ const UPDATE_REPO_NAME: &str = "Valorant-Streamer-Radar";
 const COMMUNITY_REPO_OWNER: &str = "svg2709";
 const COMMUNITY_REPO_NAME: &str = "Valorant-Streamer-Radar";
 const DEFAULT_SERVER_OVERRIDE: &str = "auto";
-const CUSTOM_TOAST_APP_ID: &str = "ValorantStreamerRadar";
+const CUSTOM_TOAST_APP_ID: &str = "ValorantStreamerRadar.App";
 
 const SINGLE_INSTANCE_PORT: u16 = 47831;
 const MAX_HISTORY: usize = 300;
@@ -376,61 +376,89 @@ fn create_tray_alert_frames() -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// Writes a valid 32x32 32-bit BGRA `.ico` file for Windows Toast branding with zero image crate deps.
-#[cfg(windows)]
-fn ensure_toast_icon_file() -> Option<PathBuf> {
-    let path = data_dir().join("icon.ico");
-    let rgba = radar_icon_rgba();
-    let size: u32 = 32;
-    let xor_len: u32 = size * size * 4;
-    let and_row_bytes: u32 = ((size + 31) / 32) * 4;
-    let and_len: u32 = and_row_bytes * size;
-    let dib_size: u32 = 40 + xor_len + and_len;
-
-    let mut ico = Vec::with_capacity((22 + dib_size) as usize);
-    // ICONDIR (6 bytes)
-    ico.extend_from_slice(&[0, 0, 1, 0, 1, 0]);
-    // ICONDIRENTRY (16 bytes)
-    ico.push(size as u8);
-    ico.push(size as u8);
-    ico.push(0); // color count
-    ico.push(0); // reserved
-    ico.extend_from_slice(&1u16.to_le_bytes()); // planes
-    ico.extend_from_slice(&32u16.to_le_bytes()); // bit count
-    ico.extend_from_slice(&dib_size.to_le_bytes());
-    ico.extend_from_slice(&22u32.to_le_bytes()); // offset
-    // BITMAPINFOHEADER (40 bytes)
-    ico.extend_from_slice(&40u32.to_le_bytes());
-    ico.extend_from_slice(&(size as i32).to_le_bytes());
-    ico.extend_from_slice(&((size * 2) as i32).to_le_bytes()); // height * 2 (XOR + AND)
-    ico.extend_from_slice(&1u16.to_le_bytes()); // planes
-    ico.extend_from_slice(&32u16.to_le_bytes()); // bpp
-    ico.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
-    ico.extend_from_slice(&(xor_len + and_len).to_le_bytes());
-    ico.extend_from_slice(&[0u8; 16]); // ppm + colors
-    // Bottom-up BGRA pixels
-    for y in (0..size).rev() {
-        for x in 0..size {
-            let idx = ((y * size + x) * 4) as usize;
-            ico.push(rgba[idx + 2]); // B
-            ico.push(rgba[idx + 1]); // G
-            ico.push(rgba[idx]); // R
-            ico.push(rgba[idx + 3]); // A
-        }
-    }
-    // 1bpp AND mask matching transparent rounded corners
-    for y in (0..size).rev() {
-        let mut row = vec![0u8; and_row_bytes as usize];
-        for x in 0..size {
-            let idx = ((y * size + x) * 4) as usize;
-            if rgba[idx + 3] == 0 {
-                row[(x / 8) as usize] |= 1u8 << (7 - (x % 8));
+/// Pure-Rust RGBA PNG encoder (valid zlib stored blocks + IEEE CRC-32 + Adler-32) with zero image crate deps.
+#[cfg(any(windows, test))]
+fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    fn crc32_ieee(parts: &[&[u8]]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for part in parts {
+            for &b in *part {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
             }
         }
-        ico.extend_from_slice(&row);
+        !crc
     }
 
-    fs::write(&path, &ico).ok()?;
+    fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let crc = crc32_ieee(&[kind, data]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    let row_bytes = (width as usize) * 4;
+    let mut raw = Vec::with_capacity((height as usize) * (row_bytes + 1));
+    for y in 0..height as usize {
+        raw.push(0u8); // PNG filter type 0 (None)
+        let start = y * row_bytes;
+        let end = (start + row_bytes).min(rgba.len());
+        if start < rgba.len() {
+            raw.extend_from_slice(&rgba[start..end]);
+        }
+        let missing = row_bytes.saturating_sub(end.saturating_sub(start));
+        if missing > 0 {
+            raw.resize(raw.len() + missing, 0);
+        }
+    }
+
+    // Wrap raw scanlines in a valid RFC 1950 zlib stream using RFC 1951 stored DEFLATE blocks.
+    let mut zlib = Vec::with_capacity(raw.len() + 32);
+    zlib.extend_from_slice(&[0x78, 0x01]);
+    let mut pos = 0usize;
+    while pos < raw.len() || pos == 0 {
+        let take = (raw.len() - pos).min(65535);
+        let is_last = pos + take >= raw.len();
+        zlib.push(if is_last { 0x01 } else { 0x00 });
+        let len = take as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(&raw[pos..pos + take]);
+        pos += take;
+        if is_last {
+            break;
+        }
+    }
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for &b in &raw {
+        s1 = (s1 + b as u32) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    zlib.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]); // PNG signature
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+    push_chunk(&mut png, b"IHDR", &ihdr);
+    push_chunk(&mut png, b"IDAT", &zlib);
+    push_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+/// Writes a valid 32x32 RGBA `.png` file for Windows WinRT Toast `IconUri` and `.icon(...)` branding.
+#[cfg(windows)]
+fn ensure_toast_icon_file() -> Option<PathBuf> {
+    let path = data_dir().join("toast_icon.png");
+    let png = encode_rgba_png(32, 32, &radar_icon_rgba());
+    fs::write(&path, &png).ok()?;
     Some(path)
 }
 
@@ -450,7 +478,6 @@ struct AppConfig {
     start_with_windows: bool,
     #[serde(default = "default_server_override", alias = "shard_override")]
     server_override: String,
-    #[allow(dead_code)]
     #[serde(default = "default_true")]
     use_custom_toast_app_id: bool,
     #[serde(default = "default_true")]
@@ -621,6 +648,8 @@ struct ChatMessage {
     body: String,
     #[serde(default, rename = "type")]
     msg_type: String,
+    #[serde(skip)]
+    from_match_room: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -630,6 +659,9 @@ struct ChatStreamPlug {
     handle: Option<String>,
     raw_message: String,
     priority: u8,
+    /// When true (e.g. standalone `@handle` with no explicit "live" phrasing), only report
+    /// the channel if live verification confirms it is actually streaming right now.
+    require_live_verification: bool,
 }
 
 fn default_platform() -> String {
@@ -748,6 +780,8 @@ struct AppState {
     last_scanned_match: Option<String>,
     last_match_summary: Option<LastMatchSummary>,
     chat_buffer: Vec<ChatMessage>,
+    active_match_cids: Vec<String>,
+    last_coregame_root: Option<String>,
     yt_key_check: CheckState,
     twitch_key_check: CheckState,
     streamer_verify: CheckState,
@@ -3182,9 +3216,62 @@ async fn fetch_local_entitlements(local: &Client) -> Result<EntitlementsResponse
     Ok(ent)
 }
 
+/// Normalizes a Riot PUUID / PID string by stripping any `@region.pvp.net...` domain suffix.
+fn normalize_chat_puuid(raw: &str) -> String {
+    raw.split('@').next().unwrap_or("").trim().to_string()
+}
+
+/// Returns true for non-match conversations (party chat, lobby chat, private whispers) that must
+/// never leak into post-match lobby scanning.
+fn is_excluded_chat_cid(cid: &str) -> bool {
+    let lower = cid.to_ascii_lowercase();
+    lower.contains("ares-parties") || lower.contains("ares-lobby") || lower.contains("party@")
+}
+
+/// Returns true when a conversation ID clearly belongs to a Valorant match room
+/// (coregame team/all chat, pregame agent select, or postgame scoreboard chat).
+fn is_match_chat_cid(cid: &str) -> bool {
+    let lower = cid.to_ascii_lowercase();
+    if is_excluded_chat_cid(&lower) {
+        return false;
+    }
+    lower.contains("ares-coregame")
+        || lower.contains("ares-pregame")
+        || lower.contains("ares-postgame")
+        || lower.contains("ares-custom")
+}
+
+/// Extracts a stable match root identifier from a coregame CID so Team chat (`_blue`/`_red`)
+/// and All chat of the same match share one root, while a new match yields a different root.
+fn coregame_cid_root(cid: &str) -> Option<String> {
+    let lower = cid.to_ascii_lowercase();
+    if !lower.contains("ares-coregame") {
+        return None;
+    }
+    let before_at = lower.split('@').next().unwrap_or("");
+    let id_part = before_at.rsplit('/').next().unwrap_or(before_at).trim();
+    let root = id_part
+        .trim_end_matches("_blue")
+        .trim_end_matches("_red")
+        .trim_end_matches("_all")
+        .trim_end_matches("-blue")
+        .trim_end_matches("-red")
+        .trim_end_matches("-all")
+        .trim();
+    if root.is_empty() {
+        None
+    } else {
+        Some(root.to_string())
+    }
+}
+
 /// Null-tolerant parser for Riot's `/chat/v6/messages` response so `null` fields on
-/// anonymous/system messages never drop valid chat records.
-fn parse_chat_messages(val: &Value) -> Vec<ChatMessage> {
+/// anonymous/system messages never drop valid chat records, and falls back to `pid` and `name`.
+fn parse_chat_messages_with_cid(
+    val: &Value,
+    fallback_cid: Option<&str>,
+    from_match_room: bool,
+) -> Vec<ChatMessage> {
     val["messages"]
         .as_array()
         .map(|arr| {
@@ -3192,24 +3279,40 @@ fn parse_chat_messages(val: &Value) -> Vec<ChatMessage> {
                 .map(|v| {
                     let raw_puuid = v["puuid"].as_str().unwrap_or("").trim();
                     let puuid = if !raw_puuid.is_empty() {
-                        raw_puuid.to_string()
+                        normalize_chat_puuid(raw_puuid)
                     } else {
-                        v["pid"]
-                            .as_str()
-                            .and_then(|pid| pid.split('@').next())
-                            .unwrap_or("")
-                            .trim()
-                            .to_string()
+                        normalize_chat_puuid(v["pid"].as_str().unwrap_or(""))
+                    };
+                    let mut game_name = v["game_name"].as_str().unwrap_or("").trim().to_string();
+                    let mut game_tag = v["game_tag"].as_str().unwrap_or("").trim().to_string();
+                    if game_name.is_empty() {
+                        if let Some(full_name) = v["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            if let Some((n, t)) = full_name.split_once('#') {
+                                game_name = n.trim().to_string();
+                                if game_tag.is_empty() {
+                                    game_tag = t.trim().to_string();
+                                }
+                            } else {
+                                game_name = full_name.to_string();
+                            }
+                        }
+                    }
+                    let raw_cid = v["cid"].as_str().unwrap_or("").trim();
+                    let cid = if !raw_cid.is_empty() {
+                        raw_cid.to_string()
+                    } else {
+                        fallback_cid.unwrap_or("").to_string()
                     };
                     ChatMessage {
                         id: v["id"].as_str().unwrap_or("").to_string(),
                         mid: v["mid"].as_str().unwrap_or("").to_string(),
-                        cid: v["cid"].as_str().unwrap_or("").to_string(),
+                        cid,
                         puuid,
-                        game_name: v["game_name"].as_str().unwrap_or("").to_string(),
-                        game_tag: v["game_tag"].as_str().unwrap_or("").to_string(),
+                        game_name,
+                        game_tag,
                         body: v["body"].as_str().unwrap_or("").to_string(),
                         msg_type: v["type"].as_str().unwrap_or("").to_string(),
+                        from_match_room,
                     }
                 })
                 .collect()
@@ -3217,39 +3320,166 @@ fn parse_chat_messages(val: &Value) -> Vec<ChatMessage> {
         .unwrap_or_default()
 }
 
-async fn fetch_local_chat_messages(local: &Client) -> Result<Vec<ChatMessage>> {
+#[cfg(test)]
+fn parse_chat_messages(val: &Value) -> Vec<ChatMessage> {
+    parse_chat_messages_with_cid(val, None, false)
+}
+
+/// Extracts match conversation IDs from Riot's `/chat/v6/conversations*` JSON payload.
+fn parse_match_conversation_cids(val: &Value, all_entries_are_match: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(arr) = val["conversations"].as_array() else {
+        return out;
+    };
+    for conv in arr {
+        let cid = conv["cid"].as_str().unwrap_or("").trim();
+        if cid.is_empty() || is_excluded_chat_cid(cid) {
+            continue;
+        }
+        let ty = conv["type"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+        if all_entries_are_match || is_match_chat_cid(cid) || ty == "groupchat" {
+            if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(cid)) {
+                out.push(cid.to_string());
+            }
+        }
+    }
+    out
+}
+
+struct LocalChatSnapshot {
+    messages: Vec<ChatMessage>,
+    match_cids: Vec<String>,
+}
+
+/// Fetches active Valorant match chat messages from Riot Client's local API (`127.0.0.1`).
+/// Queries `/chat/v6/conversations/ares-coregame`, `/chat/v6/conversations/ares-pregame`, and
+/// `/chat/v6/conversations` first, then fetches `/chat/v6/messages?cid=<cid>` for every active
+/// match room (All chat, Team chat, Pregame, Postgame) plus bare `/chat/v6/messages` as fallback.
+async fn fetch_local_chat_snapshot(
+    local: &Client,
+    known_cids: &[String],
+) -> Result<LocalChatSnapshot> {
     let (port, password, protocol) = read_riot_lockfile()?;
     let auth_header = format!("Basic {}", STANDARD.encode(format!("riot:{password}")));
-    let url = format!("{protocol}://127.0.0.1:{port}/chat/v6/messages");
+    let base = format!("{protocol}://127.0.0.1:{port}");
 
-    let resp = local
-        .get(&url)
-        .header("Authorization", auth_header)
-        .header("Accept", "application/json")
-        .header("User-Agent", BROWSER_UA)
-        .send()
-        .await?;
+    let fetch_json = |path: String, cid: Option<String>| {
+        let cli = local.clone();
+        let auth = auth_header.clone();
+        async move {
+            let mut req = cli
+                .get(&path)
+                .header("Authorization", auth)
+                .header("Accept", "application/json")
+                .header("User-Agent", BROWSER_UA)
+                .timeout(Duration::from_secs(4));
+            if let Some(c) = cid {
+                req = req.query(&[("cid", c)]);
+            }
+            let resp = req.send().await?;
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(anyhow!("HTTP {} on {}", status.as_u16(), path));
+            }
+            let val: Value = resp.json().await?;
+            Ok(val)
+        }
+    };
 
-    if !resp.status().is_success() {
-        return Err(anyhow!("Local chat API returned HTTP {}", resp.status().as_u16()));
+    // Step 1: Discover active match conversations (coregame team/all, pregame, postgame/groupchat)
+    let (core_res, pre_res, all_conv_res, bare_msgs_res) = tokio::join!(
+        fetch_json(format!("{base}/chat/v6/conversations/ares-coregame"), None),
+        fetch_json(format!("{base}/chat/v6/conversations/ares-pregame"), None),
+        fetch_json(format!("{base}/chat/v6/conversations"), None),
+        fetch_json(format!("{base}/chat/v6/messages"), None),
+    );
+
+    let mut match_cids: Vec<String> = Vec::new();
+    let mut push_cid = |cid: String| {
+        if !cid.is_empty()
+            && !is_excluded_chat_cid(&cid)
+            && !match_cids.iter().any(|c| c.eq_ignore_ascii_case(&cid))
+        {
+            match_cids.push(cid);
+        }
+    };
+    if let Ok(ref v) = core_res {
+        for c in parse_match_conversation_cids(v, true) {
+            push_cid(c);
+        }
     }
-    let val: Value = resp.json().await?;
-    Ok(parse_chat_messages(&val))
+    if let Ok(ref v) = pre_res {
+        for c in parse_match_conversation_cids(v, true) {
+            push_cid(c);
+        }
+    }
+    if let Ok(ref v) = all_conv_res {
+        for c in parse_match_conversation_cids(v, false) {
+            push_cid(c);
+        }
+    }
+
+    // Also probe previously known match CIDs from this match in case Riot just removed them from /conversations
+    let mut query_cids = match_cids.clone();
+    for old_cid in known_cids {
+        if !old_cid.is_empty()
+            && !is_excluded_chat_cid(old_cid)
+            && !query_cids.iter().any(|c| c.eq_ignore_ascii_case(old_cid))
+        {
+            query_cids.push(old_cid.clone());
+        }
+    }
+
+    // Step 2: Fetch message history for every match conversation CID in parallel
+    let mut all_messages: Vec<ChatMessage> = Vec::new();
+    let mut any_ok = core_res.is_ok() || pre_res.is_ok() || all_conv_res.is_ok() || bare_msgs_res.is_ok();
+
+    if let Ok(ref v) = bare_msgs_res {
+        all_messages.extend(parse_chat_messages_with_cid(v, None, false));
+    }
+
+    if !query_cids.is_empty() {
+        let mut set = JoinSet::new();
+        for cid in query_cids {
+            let fut = fetch_json(format!("{base}/chat/v6/messages"), Some(cid.clone()));
+            set.spawn(async move { (cid, fut.await) });
+        }
+        while let Some(joined) = set.join_next().await {
+            if let Ok((cid, Ok(v))) = joined {
+                any_ok = true;
+                all_messages.extend(parse_chat_messages_with_cid(&v, Some(&cid), true));
+            }
+        }
+    }
+
+    if !any_ok {
+        return Err(anyhow!(
+            "Local chat API unreachable ({})",
+            bare_msgs_res
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "all chat endpoints failed".to_string())
+        ));
+    }
+
+    Ok(LocalChatSnapshot {
+        messages: all_messages,
+        match_cids,
+    })
 }
 
 fn is_match_chat_message(m: &ChatMessage) -> bool {
     if m.body.trim().is_empty() {
         return false;
     }
-    let cid = m.cid.to_ascii_lowercase();
-    let ty = m.msg_type.to_ascii_lowercase();
-    if cid.contains("ares-parties") || cid.contains("ares-lobby") {
+    if is_excluded_chat_cid(&m.cid) {
         return false;
     }
-    cid.contains("ares-coregame")
-        || cid.contains("ares-pregame")
-        || cid.contains("ares-postgame")
-        || ty == "groupchat"
+    if m.from_match_room {
+        return true;
+    }
+    let ty = m.msg_type.to_ascii_lowercase();
+    is_match_chat_cid(&m.cid) || ty == "groupchat"
 }
 
 fn chat_msg_key(m: &ChatMessage) -> String {
@@ -3258,12 +3488,13 @@ fn chat_msg_key(m: &ChatMessage) -> String {
     } else if !m.mid.is_empty() {
         m.mid.clone()
     } else {
-        format!("{}:{}", m.puuid, m.body.trim())
+        format!("{}:{}:{}", m.cid, m.puuid, m.body.trim())
     }
 }
 
-fn merge_chat_messages(target: &mut Vec<ChatMessage>, incoming: Vec<ChatMessage>) {
+fn merge_chat_messages(target: &mut Vec<ChatMessage>, incoming: Vec<ChatMessage>) -> usize {
     let mut existing: HashSet<String> = target.iter().map(chat_msg_key).collect();
+    let mut added = 0usize;
     for m in incoming {
         if !is_match_chat_message(&m) {
             continue;
@@ -3271,31 +3502,64 @@ fn merge_chat_messages(target: &mut Vec<ChatMessage>, incoming: Vec<ChatMessage>
         let key = chat_msg_key(&m);
         if existing.insert(key) {
             target.push(m);
+            added += 1;
         }
     }
-    if target.len() > 250 {
-        let drop_n = target.len() - 250;
+    if target.len() > 350 {
+        let drop_n = target.len() - 350;
         target.drain(0..drop_n);
     }
+    added
 }
 
+/// Applies a freshly fetched local chat snapshot to `AppState`, automatically rotating out
+/// messages from a previous match when a new `ares-coregame` match root appears.
+fn ingest_chat_snapshot(state: &Arc<Mutex<AppState>>, snap: LocalChatSnapshot) -> (usize, usize) {
+    let mut s = lock(state);
+    // If a brand-new coregame match root appeared, clear old match's coregame messages
+    // while keeping pregame messages from the new match.
+    if let Some(new_root) = snap.match_cids.iter().find_map(|c| coregame_cid_root(c)) {
+        if s.last_coregame_root.as_deref() != Some(new_root.as_str()) {
+            s.chat_buffer
+                .retain(|m| m.cid.to_ascii_lowercase().contains("ares-pregame"));
+            s.active_match_cids
+                .retain(|c| c.to_ascii_lowercase().contains("ares-pregame"));
+            s.last_coregame_root = Some(new_root);
+        }
+    }
+    for cid in snap.match_cids {
+        if !s.active_match_cids.iter().any(|c| c.eq_ignore_ascii_case(&cid)) {
+            s.active_match_cids.push(cid);
+        }
+    }
+    if s.active_match_cids.len() > 12 {
+        let drop_n = s.active_match_cids.len() - 12;
+        s.active_match_cids.drain(0..drop_n);
+    }
+    let added = merge_chat_messages(&mut s.chat_buffer, snap.messages);
+    (added, s.chat_buffer.len())
+}
+
+static CHAT_SPACED_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(youtube|youtu|twitch|kick)\s*\.\s*(com|be|tv)\s*/\s*").unwrap()
+});
 static CHAT_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)\b(?:https?://)?(?:www\.|m\.)?(?:youtube\.com|youtu\.be|twitch\.tv|kick\.com)/[^\s<>"'\)\]]+"#).unwrap()
 });
 static CHAT_YT_SHORT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:yt|youtube)\s*(?:/|:|@|-)\s*@?([a-z0-9._-]{3,30})\b").unwrap()
+    Regex::new(r"(?i)\b(?:yt|youtube)\s*(?:/|:|@|-|\s+is\s+|\s+)\s*@?([a-z0-9._-]{3,30})\b").unwrap()
 });
 static CHAT_TW_SHORT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:ttv|twitch)\s*(?:/|:|@|-)\s*([a-z0-9_]{3,25})\b").unwrap()
+    Regex::new(r"(?i)\b(?:ttv|twitch)\s*(?:/|:|@|-|\s+is\s+|\s+)\s*@?([a-z0-9_]{3,25})\b").unwrap()
 });
 static CHAT_KICK_SHORT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\bkick\s*(?:/|:|@|-)\s*([a-z0-9_-]{3,25})\b").unwrap()
+    Regex::new(r"(?i)\bkick\s*(?:/|:|@|-|\s+is\s+|\s+)\s*@?([a-z0-9_-]{3,25})\b").unwrap()
 });
 static CHAT_AT_HANDLE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|[\s(\[,:;\-/!|])@\s*([a-z0-9._-]{3,30})").unwrap()
 });
 static CHAT_LIVE_INTENT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:live|streaming|stream|watch|tune\s+in|sub|subscribe|follow|check\s+(?:out\s+)?my|going\s+live|i\s+am\s+live|iam\s+live|im\s+live|i'm\s+live|i\s+am\s+streaming|im\s+streaming|i'm\s+streaming)\b").unwrap()
+    Regex::new(r"(?i)\b(?:live|streaming|stream|watch|tune\s+in|sub|subscribe|follow|check\s+(?:out\s+)?(?:my\b|@)|going\s+live|i\s+am\s+live|iam\s+live|im\s+live|i'm\s+live|i\s+am\s+streaming|im\s+streaming|i'm\s+streaming)\b").unwrap()
 });
 static CHAT_YT_WORD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:yt|youtube)\b").unwrap());
 static CHAT_TW_WORD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:ttv|twitch)\b").unwrap());
@@ -3304,17 +3568,28 @@ static CHAT_KICK_WORD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b
 fn is_chat_stop_word(token: &str) -> bool {
     matches!(
         token.to_ascii_lowercase().as_str(),
-        "live" | "stream" | "streaming" | "valorant" | "val" | "gaming" | "channel"
-            | "link" | "here" | "now" | "guys" | "bro" | "pls" | "please" | "check"
-            | "watch" | "sub" | "follow" | "search" | "find" | "look" | "youtube"
-            | "twitch" | "kick" | "ttv" | "com" | "www" | "http" | "https" | "results"
-            | "shorts" | "playlist" | "videos" | "featured" | "about" | "streams"
-            | "everyone" | "all" | "team" | "gmail" | "yahoo" | "outlook"
+        "live" | "stream" | "streaming" | "streamer" | "valorant" | "val" | "gaming" | "channel"
+            | "link" | "here" | "now" | "guys" | "bro" | "bhai" | "boys" | "pls" | "please"
+            | "check" | "watch" | "sub" | "subscribe" | "follow" | "search" | "find" | "look"
+            | "youtube" | "twitch" | "kick" | "ttv" | "com" | "www" | "http" | "https" | "results"
+            | "shorts" | "short" | "playlist" | "videos" | "video" | "vid" | "featured" | "about"
+            | "streams" | "everyone" | "all" | "team" | "gmail" | "yahoo" | "outlook"
+            | "same" | "name" | "ign" | "sameign" | "par" | "pe" | "hai" | "hu" | "hoon" | "mein"
+            | "come" | "join" | "drop" | "diff" | "carry" | "clip" | "clips" | "snipe" | "sniping"
+            | "fake" | "real" | "not" | "dont" | "stop" | "going" | "right" | "for" | "the"
+            | "and" | "with" | "from" | "this" | "that" | "you" | "your" | "are" | "was" | "were"
+            | "have" | "has" | "can" | "will" | "just" | "very" | "good" | "nice" | "ggwp"
             | "jett" | "reyna" | "sage" | "omen" | "sova" | "raze" | "cypher"
             | "killjoy" | "viper" | "brimstone" | "phoenix" | "breach" | "skye"
             | "yoru" | "astra" | "kayo" | "chamber" | "neon" | "fade" | "harbor"
             | "gekko" | "deadlock" | "iso" | "clove" | "vyse" | "tejo" | "waylay"
     )
+}
+
+/// Rejoins spaced-out stream URLs like `youtube . com / @name` or `twitch . tv / name`
+/// that players sometimes type to avoid in-game chat filtering.
+fn normalize_spaced_chat_urls(trimmed: &str) -> String {
+    CHAT_SPACED_URL_RE.replace_all(trimmed, "$1.$2/").into_owned()
 }
 
 fn extract_chat_at_handle(trimmed: &str) -> Option<String> {
@@ -3509,9 +3784,10 @@ fn extract_chat_stream_plug(body: &str) -> Option<ChatStreamPlug> {
     if trimmed.is_empty() {
         return None;
     }
+    let url_norm = normalize_spaced_chat_urls(trimmed);
 
-    // Priority 3: Direct YouTube / Twitch / Kick URL (with or without https://)
-    for m in CHAT_URL_RE.find_iter(trimmed) {
+    // Priority 3: Direct YouTube / Twitch / Kick URL (with or without https://, including spaced-out URLs)
+    for m in CHAT_URL_RE.find_iter(&url_norm) {
         let raw_link = m.as_str().trim_end_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | ')' | ']'));
         let full_url = if raw_link.to_ascii_lowercase().starts_with("http://")
             || raw_link.to_ascii_lowercase().starts_with("https://")
@@ -3539,61 +3815,73 @@ fn extract_chat_stream_plug(body: &str) -> Option<ChatStreamPlug> {
             handle,
             raw_message: trimmed.to_string(),
             priority: 3,
+            require_live_verification: false,
         });
     }
 
-    // Priority 2: Shorthand like "ttv/vexfps", "yt/@RohanGaming", "kick/kairo"
-    for (re, platform) in [
-        (&*CHAT_YT_SHORT_RE, "YouTube"),
-        (&*CHAT_TW_SHORT_RE, "Twitch"),
-        (&*CHAT_KICK_SHORT_RE, "Kick"),
-    ] {
-        if let Some(caps) = re.captures(trimmed) {
-            let handle = caps[1].trim_matches(|c: char| c == '.' || c == '-');
-            if handle.len() >= 3 && !is_chat_stop_word(handle) {
-                let url = match platform {
-                    "YouTube" => format!("https://www.youtube.com/@{handle}"),
-                    "Twitch" => format!("https://www.twitch.tv/{handle}"),
-                    _ => format!("https://kick.com/{handle}"),
-                };
-                return Some(ChatStreamPlug {
-                    platform: platform.to_string(),
-                    url: Some(url),
-                    handle: Some(handle.to_string()),
-                    raw_message: trimmed.to_string(),
-                    priority: 2,
-                });
+    let non_promo = is_non_promo_chat(trimmed);
+
+    // Priority 2: Shorthand like "ttv/vexfps", "yt/@RohanGaming", "yt RohanFPS", "twitch kairofps", "kick/kairo"
+    if !non_promo {
+        for (re, platform) in [
+            (&*CHAT_YT_SHORT_RE, "YouTube"),
+            (&*CHAT_TW_SHORT_RE, "Twitch"),
+            (&*CHAT_KICK_SHORT_RE, "Kick"),
+        ] {
+            for caps in re.captures_iter(trimmed) {
+                let handle = caps[1].trim_matches(|c: char| c == '.' || c == '-');
+                if handle.len() >= 3 && !is_chat_stop_word(handle) {
+                    let url = match platform {
+                        "YouTube" => format!("https://www.youtube.com/@{handle}"),
+                        "Twitch" => format!("https://www.twitch.tv/{handle}"),
+                        _ => format!("https://kick.com/{handle}"),
+                    };
+                    return Some(ChatStreamPlug {
+                        platform: platform.to_string(),
+                        url: Some(url),
+                        handle: Some(handle.to_string()),
+                        raw_message: trimmed.to_string(),
+                        priority: 2,
+                        require_live_verification: false,
+                    });
+                }
             }
+        }
+    }
+
+    let platform = detect_chat_platform_word(trimmed);
+    let at_handle = extract_chat_at_handle(trimmed);
+
+    // Priority 2: "@handle" paired with platform word in any order (e.g. "@RohanFPS yt", "@kairo twitch")
+    if !non_promo {
+        if let (Some(plat), Some(handle)) = (platform, at_handle.clone()) {
+            let url = match plat {
+                "YouTube" => format!("https://www.youtube.com/@{handle}"),
+                "Twitch" => format!("https://www.twitch.tv/{handle}"),
+                _ => format!("https://kick.com/{handle}"),
+            };
+            return Some(ChatStreamPlug {
+                platform: plat.to_string(),
+                url: Some(url),
+                handle: Some(handle),
+                raw_message: trimmed.to_string(),
+                priority: 2,
+                require_live_verification: false,
+            });
         }
     }
 
     // Priority 1/2: Weighted live/stream self-promo intent ("i am live @name", "im live on yt",
     // "yt same name", "yt pe live hu") while rejecting negations, questions, and stream-snipe remarks.
-    if !is_non_promo_chat(trimmed) && score_chat_promo_intent(trimmed) >= 1.0 {
-        let platform = detect_chat_platform_word(trimmed);
-        let at_handle = extract_chat_at_handle(trimmed);
-
+    if !non_promo && score_chat_promo_intent(trimmed) >= 1.0 {
         if let Some(plat) = platform {
-            if let Some(handle) = at_handle {
-                let url = match plat {
-                    "YouTube" => format!("https://www.youtube.com/@{handle}"),
-                    "Twitch" => format!("https://www.twitch.tv/{handle}"),
-                    _ => format!("https://kick.com/{handle}"),
-                };
-                return Some(ChatStreamPlug {
-                    platform: plat.to_string(),
-                    url: Some(url),
-                    handle: Some(handle),
-                    raw_message: trimmed.to_string(),
-                    priority: 2,
-                });
-            }
             return Some(ChatStreamPlug {
                 platform: plat.to_string(),
                 url: None,
                 handle: None,
                 raw_message: trimmed.to_string(),
                 priority: 1,
+                require_live_verification: false,
             });
         }
 
@@ -3606,6 +3894,7 @@ fn extract_chat_stream_plug(body: &str) -> Option<ChatStreamPlug> {
                 handle: Some(handle),
                 raw_message: trimmed.to_string(),
                 priority: 2,
+                require_live_verification: false,
             });
         }
 
@@ -3617,6 +3906,22 @@ fn extract_chat_stream_plug(body: &str) -> Option<ChatStreamPlug> {
                 handle: None,
                 raw_message: trimmed.to_string(),
                 priority: 1,
+                require_live_verification: false,
+            });
+        }
+    }
+
+    // Standalone "@handle" dropped in chat without explicit live/platform words (e.g. "@RohanFPS"):
+    // only surfaces if live verification confirms the channel is actively streaming right now.
+    if !non_promo {
+        if let Some(handle) = at_handle {
+            return Some(ChatStreamPlug {
+                platform: "Any".to_string(),
+                url: None,
+                handle: Some(handle),
+                raw_message: trimmed.to_string(),
+                priority: 1,
+                require_live_verification: true,
             });
         }
     }
@@ -3643,10 +3948,12 @@ fn extract_player_chat_stream_plug(messages: &[&ChatMessage]) -> Option<ChatStre
                 Some(prev) => {
                     plug.priority > prev.priority
                         || (plug.priority == prev.priority
-                            && ((plug.handle.is_some() && prev.handle.is_none())
-                                || (plug.platform != "Any" && prev.platform == "Any")
-                                || (plug.handle.is_some() == prev.handle.is_some()
-                                    && plug.platform == prev.platform)))
+                            && ((!plug.require_live_verification && prev.require_live_verification)
+                                || (plug.require_live_verification == prev.require_live_verification
+                                    && ((plug.handle.is_some() && prev.handle.is_none())
+                                        || (plug.platform != "Any" && prev.platform == "Any")
+                                        || (plug.handle.is_some() == prev.handle.is_some()
+                                            && plug.platform == prev.platform)))))
                 }
             };
             if take {
@@ -3690,11 +3997,13 @@ fn extract_player_chat_stream_plug(messages: &[&ChatMessage]) -> Option<ChatStre
                 handle: Some(handle),
                 raw_message: combined_raw,
                 priority: 2,
+                require_live_verification: false,
             };
             let take = match &best {
                 None => true,
                 Some(prev) => {
                     prev.priority < 2
+                        || prev.require_live_verification
                         || (prev.handle.is_none() && combined.handle.is_some())
                         || (prev.platform == "Any" && combined.platform != "Any")
                 }
@@ -3705,7 +4014,11 @@ fn extract_player_chat_stream_plug(messages: &[&ChatMessage]) -> Option<ChatStre
         } else if let (Some(lm), Some(plat)) = (live_msg, any_platform) {
             let take = match &best {
                 None => true,
-                Some(prev) => prev.priority < 1 || (prev.priority == 1 && prev.platform == "Any"),
+                Some(prev) => {
+                    prev.priority < 1
+                        || prev.require_live_verification
+                        || (prev.priority == 1 && prev.platform == "Any")
+                }
             };
             if take {
                 best = Some(ChatStreamPlug {
@@ -3714,6 +4027,7 @@ fn extract_player_chat_stream_plug(messages: &[&ChatMessage]) -> Option<ChatStre
                     handle: None,
                     raw_message: lm.to_string(),
                     priority: 1,
+                    require_live_verification: false,
                 });
             }
         }
@@ -5971,17 +6285,30 @@ fn merge_directories(local: &[DirectoryStreamer], remote: &[DirectoryStreamer]) 
 
 #[cfg(windows)]
 fn register_toast_app_id(enable: bool) {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> i32;
+    }
+
     if !enable {
         CUSTOM_APP_ID_READY.store(false, Ordering::Relaxed);
         return;
     }
+
+    let wide_id: Vec<u16> = CUSTOM_TOAST_APP_ID.encode_utf16().chain(std::iter::once(0)).collect();
+    let hr = unsafe { SetCurrentProcessExplicitAppUserModelID(wide_id.as_ptr()) };
+    if hr < 0 {
+        log(format!("SetCurrentProcessExplicitAppUserModelID returned HRESULT 0x{:08X}", hr as u32));
+    }
+
     use winreg::{enums::HKEY_CURRENT_USER, RegKey};
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let subkey = format!(r"Software\Classes\AppUserModelId\{CUSTOM_TOAST_APP_ID}");
     match hkcu.create_subkey(&subkey) {
         Ok((key, _)) => {
             let _ = key.set_value("DisplayName", &"Valorant Streamer Radar");
-            let _ = key.set_value("IconBackgroundColor", &"FF000000");
+            let _ = key.set_value("IconBackgroundColor", &"0");
+            let _ = key.set_value("ShowInSettings", &1u32);
             if let Some(icon_path) = ensure_toast_icon_file() {
                 let _ = key.set_value("IconUri", &icon_path.to_string_lossy().to_string());
             }
@@ -5998,9 +6325,59 @@ fn register_toast_app_id(enable: bool) {
 fn register_toast_app_id(_enable: bool) {}
 
 #[cfg(windows)]
+fn send_windows_toast(
+    title: String,
+    line1: String,
+    line2: String,
+    click_url: Option<String>,
+    use_custom_app_id: bool,
+) {
+    std::thread::spawn(move || {
+        use tauri_winrt_notification::{Duration as ToastDuration, IconCrop, Sound, Toast};
+        let icon_path = ensure_toast_icon_file();
+        let try_send = |app_id: &str| {
+            let mut toast = Toast::new(app_id)
+                .title(&title)
+                .text1(&line1)
+                .text2(&line2)
+                .sound(Some(Sound::Default))
+                .duration(ToastDuration::Long);
+            if let Some(ref p) = icon_path {
+                toast = toast.icon(p, IconCrop::Square, "Valorant Streamer Radar");
+            }
+            if let Some(ref url) = click_url {
+                let url_owned = url.clone();
+                toast = toast.on_activated(move |_| {
+                    let _ = open::that(&url_owned);
+                    Ok(())
+                });
+            }
+            toast.show()
+        };
+
+        let prefer_custom = use_custom_app_id && CUSTOM_APP_ID_READY.load(Ordering::Relaxed);
+        if prefer_custom {
+            match try_send(CUSTOM_TOAST_APP_ID) {
+                Ok(()) => log(format!("Windows toast shown via {CUSTOM_TOAST_APP_ID}: {title}")),
+                Err(e) => {
+                    log(format!("Custom AUMID toast failed ({e}); retrying with Windows PowerShell compatibility ID"));
+                    match try_send(Toast::POWERSHELL_APP_ID) {
+                        Ok(()) => log(format!("Windows toast shown via fallback PowerShell ID: {title}")),
+                        Err(e2) => log(format!("Windows toast fallback also failed: {e2}")),
+                    }
+                }
+            }
+        } else {
+            match try_send(Toast::POWERSHELL_APP_ID) {
+                Ok(()) => log(format!("Windows toast shown via PowerShell compatibility ID: {title}")),
+                Err(e) => log(format!("Windows toast failed: {e}")),
+            }
+        }
+    });
+}
+
+#[cfg(windows)]
 fn show_toast(entry: &StreamerEntry, use_custom_app_id: bool) {
-    use tauri_winrt_notification::{Duration as ToastDuration, Toast};
-    let url = entry.url.clone();
     let relation = if entry.team_relation.is_empty() {
         String::new()
     } else {
@@ -6013,29 +6390,39 @@ fn show_toast(entry: &StreamerEntry, use_custom_app_id: bool) {
     } else {
         format!("{} ({})", short(&entry.title, 90), entry.channel)
     };
-    let app_id = if use_custom_app_id && CUSTOM_APP_ID_READY.load(Ordering::Relaxed) {
-        CUSTOM_TOAST_APP_ID
-    } else {
-        Toast::POWERSHELL_APP_ID
-    };
-    let result = Toast::new(app_id)
-        .title(&title)
-        .text1(&line1)
-        .text2("Click to open stream | link copied to clipboard")
-        .duration(ToastDuration::Long)
-        .on_activated(move |_| {
-            let _ = open::that(&url);
-            Ok(())
-        })
-        .show();
-    if let Err(e) = result {
-        log(format!("Toast failed: {e}"));
-    }
+    send_windows_toast(
+        title,
+        line1,
+        "Click to open stream | link copied to clipboard".to_string(),
+        Some(entry.url.clone()),
+        use_custom_app_id,
+    );
 }
 
 #[cfg(not(windows))]
 fn show_toast(entry: &StreamerEntry, _use_custom_app_id: bool) {
     log(format!("LIVE: {} -> {}", entry.riot_id, entry.url));
+}
+
+#[cfg(windows)]
+fn show_test_toast(use_custom_app_id: bool) {
+    let mode = if use_custom_app_id {
+        "Custom App Branding"
+    } else {
+        "PowerShell Compatibility Mode"
+    };
+    send_windows_toast(
+        "Valorant Streamer Radar — Notifications Working!".to_string(),
+        format!("Desktop popups are active ({mode})."),
+        "If Windows hides popups, check Focus Assist / Do Not Disturb.".to_string(),
+        None,
+        use_custom_app_id,
+    );
+}
+
+#[cfg(not(windows))]
+fn show_test_toast(_use_custom_app_id: bool) {
+    log("Test notification triggered (non-Windows build)".to_string());
 }
 
 /// Returns true when a match is high-confidence enough to warrant a subtle tray icon ping/glow.
@@ -6054,18 +6441,29 @@ fn record_and_notify(
     use_custom_app_id: bool,
 ) {
     let should_alert = !entry.confidence_tier.eq_ignore_ascii_case("Unverified");
-    let is_new = {
+    let trigger_new_alert = {
         let mut s = lock(state);
         if let Some(existing) = s
             .history
             .iter_mut()
             .find(|e| e.match_id == entry.match_id && e.riot_id == entry.riot_id && e.platform == entry.platform)
         {
-            if existing.chat_message.is_empty() && !entry.chat_message.is_empty() {
+            let was_unverified = existing.confidence_tier.eq_ignore_ascii_case("Unverified");
+            let mut updated = false;
+            if (was_unverified && should_alert)
+                || entry.confidence > existing.confidence
+                || (existing.source != "Chat" && entry.source == "Chat")
+            {
+                *existing = entry.clone();
+                updated = true;
+            } else if existing.chat_message.is_empty() && !entry.chat_message.is_empty() {
                 existing.chat_message = entry.chat_message.clone();
+                updated = true;
+            }
+            if updated {
                 save_json("streamer_history.json", &s.history);
             }
-            false
+            was_unverified && should_alert
         } else {
             s.history.insert(0, entry.clone());
             s.history.truncate(MAX_HISTORY);
@@ -6080,7 +6478,7 @@ fn record_and_notify(
             let _ = cb.set_text(entry.url.clone());
         }
     }
-    if is_new && should_alert {
+    if trigger_new_alert && should_alert {
         show_toast(&entry, use_custom_app_id);
         if is_high_confidence_match(&entry) {
             trigger_tray_alert(&entry);
@@ -6194,6 +6592,7 @@ async fn scan_player(
     region: &'static ServerRegionInfo,
     player_info: MatchPlayerInfo,
     chat_plug: Option<ChatStreamPlug>,
+    chat_stats: (usize, usize),
 ) -> (Vec<StreamerEntry>, LastMatchPlayerAudit) {
     let player = player_info.record;
     let riot_id = format!("{}#{}", player.game_name, player.tag_line);
@@ -6512,18 +6911,35 @@ async fn scan_player(
         };
         audit_steps.push(PlayerCheckStep {
             stage: "Match Chat".to_string(),
-            outcome: "Matched".to_string(),
+            outcome: if plug.require_live_verification {
+                "Checking @handle".to_string()
+            } else {
+                "Matched".to_string()
+            },
             detail: format!(
                 "Detected {} self-plug in post-match chat: \"{}\"",
                 plat_label,
                 short(&plug.raw_message, 90)
             ),
         });
-        let existing_match = if plug.platform == "Any" {
-            out.first_mut()
-        } else {
-            out.iter_mut().find(|e| e.platform.eq_ignore_ascii_case(&plug.platform))
-        };
+        let plug_handle_norm = plug.handle.as_deref().map(normalize).unwrap_or_default();
+        let plug_url_lc = plug.url.as_deref().map(|u| u.to_ascii_lowercase()).unwrap_or_default();
+        let existing_match = out.iter_mut().find(|e| {
+            let plat_ok = plug.platform == "Any" || e.platform.eq_ignore_ascii_case(&plug.platform);
+            if !plat_ok {
+                return false;
+            }
+            // Only merge into a Phase 1/2 detection if the chat plug has no explicit URL/handle,
+            // or if the existing detection actually matches the plugged URL/handle.
+            if plug.url.is_none() && plug.handle.is_none() {
+                return true;
+            }
+            let url_match = !plug_url_lc.is_empty() && e.url.to_ascii_lowercase() == plug_url_lc;
+            let handle_match = !plug_handle_norm.is_empty()
+                && (normalize(&e.channel) == plug_handle_norm
+                    || normalize(&last_path_segment(&e.url)) == plug_handle_norm);
+            url_match || handle_match
+        });
         if let Some(existing) = existing_match {
             existing.chat_message = quote;
             existing.confidence = 100;
@@ -6715,6 +7131,14 @@ async fn scan_player(
                         format!("Matched @{handle} from match chat + {}", best.match_reason),
                         yt_cands,
                     ));
+                } else if plug.require_live_verification {
+                    audit_steps.push(PlayerCheckStep {
+                        stage: "Chat Handle".to_string(),
+                        outcome: "Offline".to_string(),
+                        detail: format!(
+                            "Checked standalone @{handle} from match chat across YouTube, Twitch & Kick — currently offline."
+                        ),
+                    });
                 } else {
                     audit_steps.push(PlayerCheckStep {
                         stage: "Chat Handle".to_string(),
@@ -6852,10 +7276,25 @@ async fn scan_player(
             detail: "In-game chat capture is disabled in Settings.".to_string(),
         });
     } else {
+        let (total_chat, sender_chat) = chat_stats;
+        let (outcome, detail) = if total_chat == 0 {
+            (
+                "No Chat".to_string(),
+                "0 match chat messages captured from Riot local client (players may not have chatted, or check radar.log)."
+                    .to_string(),
+            )
+        } else {
+            (
+                "No Plug".to_string(),
+                format!(
+                    "Checked {total_chat} match chat message(s) ({sender_chat} from this player) — no stream plug found."
+                ),
+            )
+        };
         audit_steps.push(PlayerCheckStep {
             stage: "Match Chat".to_string(),
-            outcome: "No Plug".to_string(),
-            detail: "No stream URLs or self-promo mentions found in match chat.".to_string(),
+            outcome,
+            detail,
         });
     }
 
@@ -6936,6 +7375,21 @@ async fn scan_last_match(
     );
 
     let allow_region_fallback = config.server_override.eq_ignore_ascii_case("auto");
+
+    // Capture local match chat immediately at scan start before Riot closes the match conversation.
+    if config.capture_in_game_chat {
+        let known_cids = lock(&state).active_match_cids.clone();
+        match fetch_local_chat_snapshot(&local_client, &known_cids).await {
+            Ok(snap) => {
+                let (added, rooms) = ingest_chat_snapshot(&state, snap);
+                if added > 0 {
+                    log(format!("Pre-scan chat capture: +{added} message(s) across {rooms} room(s)"));
+                }
+            }
+            Err(e) => log(format!("Pre-scan chat capture skipped: {e}")),
+        }
+    }
+
     let fetched = fetch_match_and_names(
         &local_client,
         &public_client,
@@ -6999,20 +7453,35 @@ async fn scan_last_match(
     );
 
     let (remote, _) = fetch_remote_directory(&public_client, COMMUNITY_REPO_OWNER, COMMUNITY_REPO_NAME).await;
-    let (local_dir, mut match_chat) = {
+    if config.capture_in_game_chat {
+        let known_cids = lock(&state).active_match_cids.clone();
+        match fetch_local_chat_snapshot(&local_client, &known_cids).await {
+            Ok(snap) => {
+                let _ = ingest_chat_snapshot(&state, snap);
+            }
+            Err(e) => log(format!("Match chat refresh failed: {e}")),
+        }
+    }
+    let (local_dir, match_chat, chat_room_count) = {
         let mut s = lock(&state);
         s.remote_directory = remote.clone();
         // Keep chat_buffer intact until the next match begins so manual "Check Last Match" re-scans
         // still retain captured match-end chat even after Riot closes the match room.
-        (s.local_directory.clone(), s.chat_buffer.clone())
+        (
+            s.local_directory.clone(),
+            if config.capture_in_game_chat {
+                s.chat_buffer.clone()
+            } else {
+                Vec::new()
+            },
+            s.active_match_cids.len(),
+        )
     };
+    let total_match_chat_msgs = match_chat.len();
     if config.capture_in_game_chat {
-        if let Ok(fresh_msgs) = fetch_local_chat_messages(&local_client).await {
-            merge_chat_messages(&mut match_chat, fresh_msgs.clone());
-            merge_chat_messages(&mut lock(&state).chat_buffer, fresh_msgs);
-        }
-    } else {
-        match_chat.clear();
+        log(format!(
+            "Match chat {match_id}: {total_match_chat_msgs} message(s) buffered across {chat_room_count} room(s)"
+        ));
     }
 
     let directory = Arc::new(merge_directories(&local_dir, &remote));
@@ -7047,6 +7516,25 @@ async fn scan_last_match(
         }
     }
 
+    // Track messages sent by self or skipped party members so unmatched chat rescue never alerts on them
+    let mut attributed_msg_keys: HashSet<String> = HashSet::new();
+    for p in &players {
+        let is_self = !my_puuid.is_empty() && p.record.subject.eq_ignore_ascii_case(&my_puuid);
+        let is_skipped_party = config.skip_party_members && p.is_party_member;
+        if is_self || is_skipped_party {
+            for msg in &match_chat {
+                if (!msg.puuid.is_empty() && msg.puuid.eq_ignore_ascii_case(&p.record.subject))
+                    || (!msg.game_name.is_empty()
+                        && msg.game_name.eq_ignore_ascii_case(&p.record.game_name)
+                        && (msg.game_tag.is_empty()
+                            || msg.game_tag.eq_ignore_ascii_case(&p.record.tag_line)))
+                {
+                    attributed_msg_keys.insert(chat_msg_key(msg));
+                }
+            }
+        }
+    }
+
     // Exclude self, duplicates, (when enabled) party members, and hidden/blank Riot IDs
     let total_roster = players.len();
     let mut player_audits = build_skipped_player_audits(&players, &my_puuid, config.skip_party_members);
@@ -7060,7 +7548,7 @@ async fn scan_last_match(
     let sem = Arc::new(Semaphore::new(4));
     let mut set = JoinSet::new();
     for player_info in scannable_players {
-        let best_plug = if config.capture_in_game_chat {
+        let (best_plug, sender_msg_count) = if config.capture_in_game_chat {
             let sender_msgs: Vec<&ChatMessage> = match_chat
                 .iter()
                 .filter(|msg| {
@@ -7071,9 +7559,12 @@ async fn scan_last_match(
                                 || msg.game_tag.eq_ignore_ascii_case(&player_info.record.tag_line)))
                 })
                 .collect();
-            extract_player_chat_stream_plug(&sender_msgs)
+            for m in &sender_msgs {
+                attributed_msg_keys.insert(chat_msg_key(m));
+            }
+            (extract_player_chat_stream_plug(&sender_msgs), sender_msgs.len())
         } else {
-            None
+            (None, 0)
         };
 
         let (client, cfg, dir, tok, mid, map_n, queue_n, sem) = (
@@ -7088,7 +7579,7 @@ async fn scan_last_match(
         );
         set.spawn(async move {
             let _permit = sem.acquire_owned().await.ok();
-            scan_player(
+            let (entries, audit) = scan_player(
                 client,
                 cfg,
                 dir,
@@ -7099,24 +7590,119 @@ async fn scan_last_match(
                 effective_region,
                 player_info,
                 best_plug,
+                (total_match_chat_msgs, sender_msg_count),
             )
-            .await
+            .await;
+            (entries, audit, false)
         });
+    }
+
+    // Rescue stream plugs from match chat messages whose sender PUUID was missing or hidden by Riot
+    if config.capture_in_game_chat && !match_chat.is_empty() {
+        let mut unattributed_groups: Vec<(String, Vec<&ChatMessage>)> = Vec::new();
+        for msg in &match_chat {
+            let key = chat_msg_key(msg);
+            if attributed_msg_keys.contains(&key) {
+                continue;
+            }
+            if !my_puuid.is_empty() && msg.puuid.eq_ignore_ascii_case(&my_puuid) {
+                continue;
+            }
+            let group_key = if !msg.puuid.is_empty() {
+                format!("puuid:{}", msg.puuid.to_ascii_lowercase())
+            } else if !msg.game_name.is_empty() {
+                format!(
+                    "name:{}#{}",
+                    msg.game_name.to_ascii_lowercase(),
+                    msg.game_tag.to_ascii_lowercase()
+                )
+            } else {
+                format!("msg:{key}")
+            };
+            if let Some((_, list)) = unattributed_groups.iter_mut().find(|(k, _)| *k == group_key) {
+                list.push(msg);
+            } else {
+                unattributed_groups.push((group_key, vec![msg]));
+            }
+        }
+
+        for (_gkey, msgs) in unattributed_groups {
+            if let Some(plug) = extract_player_chat_stream_plug(&msgs) {
+                if plug.url.is_some() || plug.handle.is_some() || plug.priority >= 2 {
+                    let sender_name = msgs
+                        .iter()
+                        .find(|m| is_visible_game_name(&m.game_name))
+                        .map(|m| m.game_name.trim().to_string())
+                        .unwrap_or_else(|| "Match Chat Player".to_string());
+                    let sender_tag = msgs
+                        .iter()
+                        .find(|m| !m.game_tag.trim().is_empty())
+                        .map(|m| m.game_tag.trim().to_string())
+                        .unwrap_or_else(|| "CHAT".to_string());
+                    let sender_puuid = msgs
+                        .iter()
+                        .find(|m| !m.puuid.is_empty())
+                        .map(|m| m.puuid.clone())
+                        .unwrap_or_else(|| "unmatched-chat".to_string());
+                    let synthetic = MatchPlayerInfo {
+                        record: RiotNameRecord {
+                            subject: sender_puuid,
+                            game_name: sender_name,
+                            tag_line: sender_tag,
+                        },
+                        team_relation: "Match Chat".to_string(),
+                        agent_name: String::new(),
+                        is_party_member: false,
+                    };
+                    let sender_msg_count = msgs.len();
+                    let (client, cfg, dir, tok, mid, map_n, queue_n, sem) = (
+                        public_client.clone(),
+                        config.clone(),
+                        directory.clone(),
+                        twitch_token.clone(),
+                        match_id.clone(),
+                        map_name.clone(),
+                        queue_name.clone(),
+                        sem.clone(),
+                    );
+                    set.spawn(async move {
+                        let _permit = sem.acquire_owned().await.ok();
+                        let (entries, audit) = scan_player(
+                            client,
+                            cfg,
+                            dir,
+                            tok,
+                            mid,
+                            map_n,
+                            queue_n,
+                            effective_region,
+                            synthetic,
+                            Some(plug),
+                            (total_match_chat_msgs, sender_msg_count),
+                        )
+                        .await;
+                        (entries, audit, true)
+                    });
+                }
+            }
+        }
     }
 
     let mut found = 0usize;
     let mut copied_primary = false;
     while let Some(res) = set.join_next().await {
         match res {
-            Ok((entries, audit)) => {
-                player_audits.push(audit);
+            Ok((entries, audit, is_rescued)) => {
+                if !is_rescued || !entries.is_empty() {
+                    player_audits.push(audit);
+                }
                 for entry in entries {
                     let is_alertable = !entry.confidence_tier.eq_ignore_ascii_case("Unverified");
                     let should_copy = is_alertable && !copied_primary;
                     if should_copy {
                         copied_primary = true;
                     }
-                    record_and_notify(&state, &ctx, entry, should_copy, true);
+                    record_and_notify(&state, &ctx, entry, should_copy, config.use_custom_toast_app_id);
                     found += 1;
                 }
             }
@@ -7312,6 +7898,8 @@ async fn watch_log(
     let mut last_riot_status: Option<RiotStatus> = Some(init_riot_status);
     let mut last_probe: Option<Instant> = Some(Instant::now());
     let mut last_chat_poll: Option<Instant> = None;
+    let mut last_chat_err_log: Option<Instant> = None;
+    let mut in_pregame = false;
 
     loop {
         let has_lockfile = read_riot_lockfile().is_ok();
@@ -7330,17 +7918,35 @@ async fn watch_log(
             repaint(&ctx);
         }
 
-        // Silently buffer in-game chat messages while in match so we still have them after
-        // Riot tears down the match chat room at MainMenu. Never notifies or displays during a match.
-        if in_match && has_lockfile && lock(&state).config.capture_in_game_chat {
+        // Continuously buffer local 127.0.0.1 match chat rooms whenever Valorant is active
+        // (covers pregame, mid-match app launches, team/all chat, and post-match wrap-up).
+        // Purely read-only local buffering — never notifies or displays anything during a match.
+        if next_status == RiotStatus::ValorantActive
+            && has_lockfile
+            && lock(&state).config.capture_in_game_chat
+        {
             let should_poll_chat = last_chat_poll
                 .map(|at| at.elapsed() >= Duration::from_secs(2))
                 .unwrap_or(true);
             if should_poll_chat {
                 last_chat_poll = Some(Instant::now());
-                if let Ok(msgs) = fetch_local_chat_messages(&local_client).await {
-                    let mut s = lock(&state);
-                    merge_chat_messages(&mut s.chat_buffer, msgs);
+                let known_cids = lock(&state).active_match_cids.clone();
+                match fetch_local_chat_snapshot(&local_client, &known_cids).await {
+                    Ok(snap) => {
+                        let (added, rooms) = ingest_chat_snapshot(&state, snap);
+                        if added > 0 {
+                            log(format!("Buffered +{added} local match chat message(s) across {rooms} room(s)"));
+                        }
+                    }
+                    Err(e) => {
+                        let should_log_err = last_chat_err_log
+                            .map(|at| at.elapsed() >= Duration::from_secs(60))
+                            .unwrap_or(true);
+                        if should_log_err {
+                            last_chat_err_log = Some(Instant::now());
+                            log(format!("Local match chat poll error: {e}"));
+                        }
+                    }
                 }
             }
         }
@@ -7348,6 +7954,7 @@ async fn watch_log(
         let Ok(meta) = fs::metadata(&log_path) else {
             last_pos = 0;
             last_created = None;
+            in_pregame = false;
             in_match = false;
             sleep(Duration::from_secs(5)).await;
             continue;
@@ -7357,6 +7964,7 @@ async fn watch_log(
         let len = meta.len();
         if len < last_pos || (created.is_some() && created != last_created) {
             last_pos = 0;
+            in_pregame = false;
             in_match = false;
         }
         last_created = created;
@@ -7388,29 +7996,57 @@ async fn watch_log(
                     }
                     for line in lines {
                         if line.contains("Pregame") {
-                            lock(&state).chat_buffer.clear();
+                            if !in_pregame {
+                                in_pregame = true;
+                                in_match = false;
+                                let mut s = lock(&state);
+                                s.chat_buffer.clear();
+                                s.active_match_cids.clear();
+                                s.last_coregame_root = None;
+                            }
                         } else if line.contains("InGame") {
+                            in_pregame = false;
                             if !in_match {
                                 in_match = true;
                                 last_chat_poll = None;
                                 // Keep any pregame chat messages from this lobby while clearing stale coregame chat.
-                                lock(&state)
-                                    .chat_buffer
+                                let mut s = lock(&state);
+                                s.chat_buffer
                                     .retain(|m| m.cid.to_ascii_lowercase().contains("ares-pregame"));
+                                s.active_match_cids
+                                    .retain(|c| c.to_ascii_lowercase().contains("ares-pregame"));
+                                s.last_coregame_root = None;
+                                drop(s);
                                 set_status(&state, &ctx, "In Match | Waiting for match end...");
                             }
                         } else if in_match && line.contains("MainMenu") {
+                            in_pregame = false;
                             in_match = false;
-                            // Capture any final "gg im live on yt" chat messages before Riot clears the room.
+                            // Capture final "gg im live on yt" chat messages immediately AND again after 2s
+                            // before Riot clears the match conversation room, then scan at 4s.
                             if has_lockfile && lock(&state).config.capture_in_game_chat {
-                                if let Ok(msgs) = fetch_local_chat_messages(&local_client).await {
-                                    let mut s = lock(&state);
-                                    merge_chat_messages(&mut s.chat_buffer, msgs);
+                                let known_cids = lock(&state).active_match_cids.clone();
+                                if let Ok(snap) = fetch_local_chat_snapshot(&local_client, &known_cids).await {
+                                    let (added, rooms) = ingest_chat_snapshot(&state, snap);
+                                    if added > 0 {
+                                        log(format!(
+                                            "Post-match menu chat capture: +{added} message(s) across {rooms} room(s)"
+                                        ));
+                                    }
                                 }
                             }
                             let tx = tx.clone();
+                            let local_cli = local_client.clone();
+                            let st = state.clone();
                             tokio::spawn(async move {
-                                sleep(Duration::from_secs(4)).await; // let match history propagate
+                                sleep(Duration::from_secs(2)).await;
+                                if lock(&st).config.capture_in_game_chat {
+                                    let known_cids = lock(&st).active_match_cids.clone();
+                                    if let Ok(snap) = fetch_local_chat_snapshot(&local_cli, &known_cids).await {
+                                        let _ = ingest_chat_snapshot(&st, snap);
+                                    }
+                                }
+                                sleep(Duration::from_secs(2)).await; // let match history propagate
                                 let _ = tx.send(ScanTrigger::PostMatch);
                             });
                         }
@@ -8971,11 +9607,9 @@ impl StreamerApp {
         self.cfg_draft.twitch_client_id = self.cfg_draft.twitch_client_id.trim().to_string();
         self.cfg_draft.twitch_client_secret = self.cfg_draft.twitch_client_secret.trim().to_string();
 
-        self.cfg_draft.use_custom_toast_app_id = true;
-
         save_json("config.json", &self.cfg_draft);
         set_autostart(self.cfg_draft.start_with_windows);
-        register_toast_app_id(true);
+        register_toast_app_id(self.cfg_draft.use_custom_toast_app_id);
         *lock(&TWITCH_TOKEN) = None; // reset cached token if Twitch keys changed
         {
             let mut s = lock(&self.state);
@@ -11349,6 +11983,54 @@ impl StreamerApp {
                         "Start Silently with Windows",
                         "Launches minimized in the system tray at Windows logon (HKCU Run).",
                     );
+                    ui.add_space(8.0);
+                    if toggle_row(
+                        ui,
+                        &mut self.cfg_draft.use_custom_toast_app_id,
+                        "Custom App Notification Branding",
+                        "ON by default. Turn OFF to use Windows PowerShell compatibility mode if Windows 11 hides desktop toast popups.",
+                    ) {
+                        let enabled = self.cfg_draft.use_custom_toast_app_id;
+                        register_toast_app_id(enabled);
+                        {
+                            let mut s = lock(&self.state);
+                            s.config.use_custom_toast_app_id = enabled;
+                            save_json("config.json", &s.config);
+                        }
+                        ui.ctx().request_repaint();
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        let test_btn = ui.add(
+                            egui::Button::new(
+                                RichText::new("Send Test Notification")
+                                    .font(font_semibold(12.5))
+                                    .color(ACCENT_PEARL),
+                            )
+                            .fill(BTN_SECONDARY)
+                            .stroke(Stroke::new(1.0, ACCENT_PINK))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(vec2(168.0, 30.0)),
+                        );
+                        if test_btn.clicked() {
+                            show_test_toast(self.cfg_draft.use_custom_toast_app_id);
+                            if let Some(proxy) = EVENT_LOOP_PROXY.get() {
+                                let _ = proxy.send_event(AppUserEvent::TriggerTrayAlert {
+                                    tooltip: "Valorant Streamer Radar — Test Notification".to_string(),
+                                });
+                            }
+                            set_toast(
+                                &self.state,
+                                "Test notification sent! If no banner appeared, check Windows Focus Assist or turn OFF Custom Branding.",
+                            );
+                        }
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("Verify Windows desktop popups & tray glow immediately.")
+                                .color(TEXT_MUTED)
+                                .size(12.0),
+                        );
+                    });
                 });
 
             ui.add_space(12.0);
@@ -12117,16 +12799,15 @@ fn main() -> Result<()> {
         }
     };
 
-    let mut config = {
+    let config = {
         let path = data_dir().join("config.json");
         if !path.exists() && !exe_dir().join("config.json").exists() {
             save_json("config.json", &AppConfig::default());
         }
         load_json::<AppConfig>("config.json")
     };
-    config.use_custom_toast_app_id = true;
     set_autostart(config.start_with_windows);
-    register_toast_app_id(true);
+    register_toast_app_id(config.use_custom_toast_app_id);
 
     let saved_last_match: Option<LastMatchSummary> = load_json("last_match.json");
     let initial_last_match_id = saved_last_match.as_ref().map(|m| m.match_id.clone());
@@ -12146,6 +12827,8 @@ fn main() -> Result<()> {
         last_scanned_match: initial_last_match_id,
         last_match_summary: saved_last_match,
         chat_buffer: Vec::new(),
+        active_match_cids: Vec::new(),
+        last_coregame_root: None,
         yt_key_check: CheckState::Idle,
         twitch_key_check: CheckState::Idle,
         streamer_verify: CheckState::Idle,
@@ -13091,6 +13774,7 @@ mod tests {
             game_tag: "IND".to_string(),
             body: body.to_string(),
             msg_type: "groupchat".to_string(),
+            from_match_room: false,
         };
         let m1 = mk_msg("1", "i am live");
         let m2 = mk_msg("2", "@RohanFPS");
@@ -13328,6 +14012,76 @@ mod tests {
             missing_val.is_none(),
             "Stream without VALORANT category and without 'valorant' mentioned anywhere must be rejected"
         );
+    }
+
+    #[test]
+    fn test_local_chat_conversations_spaced_urls_and_bare_handles() {
+        // 1. Conversation CID parsing excludes party/DM rooms and groups All + Team under one coregame root
+        let convs = serde_json::json!({
+            "conversations": [
+                {"cid": "abc-123@ares-coregame.ap2.pvp.net", "type": "groupchat"},
+                {"cid": "abc-123_blue@ares-coregame.ap2.pvp.net", "type": "groupchat"},
+                {"cid": "party-99@ares-parties.ap2.pvp.net", "type": "groupchat"},
+                {"cid": "friend@ap2.pvp.net", "type": "chat"}
+            ]
+        });
+        let cids = parse_match_conversation_cids(&convs, false);
+        assert_eq!(cids.len(), 2);
+        assert_eq!(
+            coregame_cid_root("abc-123@ares-coregame.ap2.pvp.net"),
+            coregame_cid_root("abc-123_blue@ares-coregame.ap2.pvp.net")
+        );
+
+        // 2. Fallback name ("Game#TAG") and pid domain stripping when queried with fallback CID
+        let msgs = parse_chat_messages_with_cid(
+            &serde_json::json!({
+                "messages": [
+                    {"id": "10", "puuid": "u1@ap2.pvp.net", "name": "RohanFPS#IND", "body": "youtube . com / @RohanFPS", "type": "groupchat"}
+                ]
+            }),
+            Some("abc-123@ares-coregame.ap2.pvp.net"),
+            true,
+        );
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].puuid, "u1");
+        assert_eq!(msgs[0].game_name, "RohanFPS");
+        assert_eq!(msgs[0].game_tag, "IND");
+        assert!(msgs[0].from_match_room);
+        assert!(is_match_chat_message(&msgs[0]));
+
+        // 3. Spaced URLs, space-separated platform handles, order-agnostic "@handle yt", and bare "@handle"
+        let spaced_url = extract_chat_stream_plug("gg youtube . com / @RohanFPS").expect("spaced yt url");
+        assert_eq!(spaced_url.platform, "YouTube");
+        assert_eq!(spaced_url.priority, 3);
+
+        let spaced_yt = extract_chat_stream_plug("yt RohanFPS").expect("space-separated yt handle");
+        assert_eq!(spaced_yt.platform, "YouTube");
+        assert_eq!(spaced_yt.handle.as_deref(), Some("RohanFPS"));
+        assert!(!spaced_yt.require_live_verification);
+
+        let rev_yt = extract_chat_stream_plug("@RohanFPS yt").expect("reversed @handle yt");
+        assert_eq!(rev_yt.platform, "YouTube");
+        assert_eq!(rev_yt.handle.as_deref(), Some("RohanFPS"));
+
+        let bare_at = extract_chat_stream_plug("@RohanFPS").expect("bare @handle");
+        assert_eq!(bare_at.platform, "Any");
+        assert_eq!(bare_at.handle.as_deref(), Some("RohanFPS"));
+        assert!(bare_at.require_live_verification);
+
+        // Stop words and agent mentions must NOT produce fake handles
+        assert!(extract_chat_stream_plug("@jett").is_none());
+        let yt_live = extract_chat_stream_plug("im live on yt").expect("generic live on yt");
+        assert!(yt_live.handle.is_none());
+    }
+
+    #[test]
+    fn test_encode_rgba_png_header_and_chunks() {
+        let png = encode_rgba_png(32, 32, &radar_icon_rgba());
+        assert!(png.len() > 4100);
+        assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert_eq!(&png[12..16], b"IHDR");
+        assert!(png.windows(4).any(|w| w == b"IDAT"));
+        assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
     }
 }
 

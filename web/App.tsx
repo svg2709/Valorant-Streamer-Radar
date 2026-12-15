@@ -855,6 +855,12 @@ export default function App() {
             onWatchStream={handleWatchStream}
             onSaveConfig={handleSaveConfig}
             onToggleRecommendationsImmediate={handleToggleRecommendationsImmediate}
+            onSendTestNotification={() => {
+              handlePreviewToast();
+              showInlineToast(
+                'Test notification sent! If no banner appeared on Windows, check Focus Assist or turn OFF Custom Branding.'
+              );
+            }}
             onHideToTray={() => {
               setWindowVisible(false);
               pushLog('log', 'Window close intercepted -> hidden to system tray.');
@@ -1076,6 +1082,12 @@ export default function App() {
                 onWatchStream={handleWatchStream}
                 onSaveConfig={handleSaveConfig}
                 onToggleRecommendationsImmediate={handleToggleRecommendationsImmediate}
+                onSendTestNotification={() => {
+                  handlePreviewToast();
+                  showInlineToast(
+                    'Test notification sent! If no banner appeared on Windows, check Focus Assist or turn OFF Custom Branding.'
+                  );
+                }}
                 onHideToTray={() => {
                   setWindowVisible(false);
                   pushLog('log', 'Window close intercepted -> hidden to system tray.');

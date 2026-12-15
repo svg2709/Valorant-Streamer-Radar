@@ -87,6 +87,7 @@ interface DesktopWindowProps {
   onWatchStream: (entry: StreamerEntry) => void;
   onSaveConfig: (nextConfig: AppConfig) => void;
   onToggleRecommendationsImmediate: (enabled: boolean) => void;
+  onSendTestNotification: (useCustomAppId: boolean) => void;
   onHideToTray: () => void;
   onRestoreFromTray: () => void;
 }
@@ -228,6 +229,7 @@ export const DesktopWindow: React.FC<DesktopWindowProps> = ({
   onWatchStream,
   onSaveConfig,
   onToggleRecommendationsImmediate,
+  onSendTestNotification,
   onHideToTray,
   onRestoreFromTray,
 }) => {
@@ -1921,6 +1923,26 @@ export const DesktopWindow: React.FC<DesktopWindowProps> = ({
                     title="Start Silently with Windows"
                     description="Launches hidden in the Windows system tray at logon."
                   />
+                  <ToggleSettingRow
+                    checked={draft.use_custom_toast_app_id}
+                    onChange={(next) =>
+                      setDraft({ ...draft, use_custom_toast_app_id: next })
+                    }
+                    title="Custom App Notification Branding"
+                    description="ON by default. Turn OFF to use Windows PowerShell compatibility mode if Windows 11 hides desktop toast popups."
+                  />
+                  <div className="flex flex-wrap items-center gap-3 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => onSendTestNotification(draft.use_custom_toast_app_id)}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#FF5CA8] bg-[#121216] px-3.5 text-xs font-semibold text-[#FFF5FA] transition-colors hover:bg-[#1A1A20]"
+                    >
+                      Send Test Notification
+                    </button>
+                    <span className="text-xs text-[#8E95A5]">
+                      Verify Windows desktop popups &amp; tray glow immediately.
+                    </span>
+                  </div>
                 </div>
               </section>
 

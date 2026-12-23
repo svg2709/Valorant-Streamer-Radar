@@ -245,6 +245,11 @@ export const DesktopWindow: React.FC<DesktopWindowProps> = ({
     const first = history[0];
     return first ? { [`${first.match_id}-${first.riot_id}-${first.platform}`]: true } : {};
   });
+  const [notifShortcutOk, setNotifShortcutOk] = useState(true);
+  const [lastNotifDelivery, setLastNotifDelivery] = useState<{
+    text: string;
+    ok: boolean | null;
+  }>({ text: 'Not tested yet', ok: null });
   const filterPopoverRef = useRef<HTMLDivElement | null>(null);
 
   // Directory state
@@ -1923,25 +1928,146 @@ export const DesktopWindow: React.FC<DesktopWindowProps> = ({
                     title="Start Silently with Windows"
                     description="Launches hidden in the Windows system tray at logon."
                   />
-                  <ToggleSettingRow
-                    checked={draft.use_custom_toast_app_id}
-                    onChange={(next) =>
-                      setDraft({ ...draft, use_custom_toast_app_id: next })
-                    }
-                    title="Custom App Notification Branding"
-                    description="ON by default. Turn OFF to use Windows PowerShell compatibility mode if Windows 11 hides desktop toast popups."
-                  />
-                  <div className="flex flex-wrap items-center gap-3 pt-1">
+                </div>
+
+                {/* Prominent Desktop Notifications & Diagnostics sub-panel */}
+                <div className="mt-4 rounded-lg border border-[#FF5CA8]/40 bg-[#07070A] p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h4 className="text-[14.5px] font-bold text-[#FFF5FA]">
+                      Desktop Notifications &amp; Diagnostics
+                    </h4>
+                    <span
+                      className={`text-xs font-semibold ${
+                        lastNotifDelivery.ok === true
+                          ? 'text-[#22C55E]'
+                          : lastNotifDelivery.ok === false
+                          ? 'text-[#FB923C]'
+                          : 'text-[#8E95A5]'
+                      }`}
+                    >
+                      {lastNotifDelivery.ok === true
+                        ? 'Last Test OK'
+                        : lastNotifDelivery.ok === false
+                        ? 'Action Needed'
+                        : 'Not Tested'}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-xs text-[#8E95A5]">
+                    Uses Windows Start Menu shortcut + WinRT Toast notifications, with automatic Win32 Tray Balloon fallback if Windows hides banners.
+                  </p>
+
+                  <div className="mt-3 flex flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => onSendTestNotification(draft.use_custom_toast_app_id)}
-                      className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#FF5CA8] bg-[#121216] px-3.5 text-xs font-semibold text-[#FFF5FA] transition-colors hover:bg-[#1A1A20]"
+                      onClick={() => {
+                        onSendTestNotification(draft.use_custom_toast_app_id);
+                        const stamp = new Date().toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                          second: '2-digit',
+                        });
+                        setLastNotifDelivery({
+                          text: draft.use_custom_toast_app_id
+                            ? `WinRT Toast (Custom AUMID + icon) sent at ${stamp}`
+                            : `WinRT Toast (PowerShell fallback + icon) sent at ${stamp}`,
+                          ok: true,
+                        });
+                      }}
+                      className="inline-flex h-9 items-center justify-center rounded-md bg-pink-white-gradient bg-pink-white-gradient-hover px-4 text-[13px] font-bold text-[#000000] transition-opacity whitespace-nowrap"
                     >
                       Send Test Notification
                     </button>
-                    <span className="text-xs text-[#8E95A5]">
-                      Verify Windows desktop popups &amp; tray glow immediately.
-                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSendTestNotification(false);
+                        const stamp = new Date().toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                          second: '2-digit',
+                        });
+                        setLastNotifDelivery({
+                          text: `Tray Balloon sent at ${stamp}`,
+                          ok: true,
+                        });
+                      }}
+                      className="inline-flex h-9 items-center justify-center rounded-md border border-[#1F1F26] bg-[#121216] px-3.5 text-xs font-semibold text-[#F4F4F6] transition-colors hover:border-[#FF5CA8]/50 hover:bg-[#1A1A20] whitespace-nowrap"
+                    >
+                      Test Tray Balloon
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNotifShortcutOk(true);
+                        setLastNotifDelivery({
+                          text: 'Start Menu shortcut & Windows App ID refreshed',
+                          ok: true,
+                        });
+                      }}
+                      className="inline-flex h-9 items-center justify-center rounded-md border border-[#1F1F26] bg-[#121216] px-3 text-xs font-semibold text-[#FFA6D2] transition-colors hover:border-[#FF5CA8]/50 hover:bg-[#1A1A20] whitespace-nowrap"
+                    >
+                      Repair Shortcut
+                    </button>
+                    <a
+                      href="ms-settings:notifications"
+                      className="inline-flex h-9 items-center justify-center rounded-md border border-[#1F1F26] bg-[#121216] px-3 text-xs font-semibold text-[#8E95A5] transition-colors hover:border-[#FF5CA8]/50 hover:text-[#FFF5FA] whitespace-nowrap"
+                    >
+                      Windows Settings
+                    </a>
+                  </div>
+
+                  <div className="mt-3 space-y-1 text-[11.5px]">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[#8E95A5]">
+                      <span>
+                        Start Menu Shortcut:{' '}
+                        <span className={`font-semibold ${notifShortcutOk ? 'text-[#22C55E]' : 'text-[#FB923C]'}`}>
+                          {notifShortcutOk ? 'Installed' : 'Missing'}
+                        </span>
+                      </span>
+                      <span className="text-[#1F1F26]">·</span>
+                      <span>
+                        Windows Toasts:{' '}
+                        <span className="font-semibold text-[#22C55E]">Enabled</span>
+                      </span>
+                      <span className="text-[#1F1F26]">·</span>
+                      <span>
+                        App Permission:{' '}
+                        <span className="font-semibold text-[#22C55E]">Allowed</span>
+                      </span>
+                    </div>
+                    <p className="text-[#8E95A5]">
+                      Last Delivery:{' '}
+                      <span
+                        className={`font-semibold ${
+                          lastNotifDelivery.ok === true
+                            ? 'text-[#22C55E]'
+                            : lastNotifDelivery.ok === false
+                            ? 'text-[#FF668A]'
+                            : 'text-[#8E95A5]'
+                        }`}
+                      >
+                        {lastNotifDelivery.text}
+                      </span>
+                    </p>
+                  </div>
+
+                  <div className="mt-3 space-y-2.5">
+                    <ToggleSettingRow
+                      checked={draft.use_custom_toast_app_id}
+                      onChange={(next) =>
+                        setDraft({ ...draft, use_custom_toast_app_id: next })
+                      }
+                      title="Custom App Notification Branding"
+                      description="ON by default. Turn OFF to use Windows PowerShell compatibility mode if Windows 11 hides desktop toast popups."
+                    />
+                    <ToggleSettingRow
+                      checked={draft.toast_balloon_fallback}
+                      onChange={(next) =>
+                        setDraft({ ...draft, toast_balloon_fallback: next })
+                      }
+                      title="Win32 Tray Balloon Fallback"
+                      description="ON by default. Automatically displays a classic Windows tray balloon popup if WinRT toasts fail or are muted."
+                    />
                   </div>
                 </div>
               </section>

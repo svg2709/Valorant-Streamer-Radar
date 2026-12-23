@@ -43,7 +43,7 @@ export interface ServerRegionInfo {
 
 export const COMMUNITY_REPO_OWNER = 'svg2709';
 export const COMMUNITY_REPO_NAME = 'Valorant-Streamer-Radar';
-export const APP_VERSION = '1.2.13';
+export const APP_VERSION = '1.2.14';
 
 export const SERVER_REGIONS: ServerRegionInfo[] = [
   {
@@ -217,6 +217,7 @@ export interface AppConfig {
   start_with_windows: boolean;
   server_override: ServerRegionOverride;
   use_custom_toast_app_id: boolean;
+  toast_balloon_fallback: boolean;
   capture_in_game_chat: boolean;
   enable_recommendations: boolean;
   skip_party_members: boolean;
@@ -368,6 +369,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   start_with_windows: true,
   server_override: 'auto',
   use_custom_toast_app_id: true,
+  toast_balloon_fallback: true,
   capture_in_game_chat: true,
   enable_recommendations: false,
   skip_party_members: true,

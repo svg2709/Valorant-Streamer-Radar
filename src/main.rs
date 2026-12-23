@@ -481,6 +481,8 @@ struct AppConfig {
     #[serde(default = "default_true")]
     use_custom_toast_app_id: bool,
     #[serde(default = "default_true")]
+    toast_balloon_fallback: bool,
+    #[serde(default = "default_true")]
     capture_in_game_chat: bool,
     #[serde(default = "default_true")]
     skip_party_members: bool,
@@ -507,6 +509,7 @@ impl Default for AppConfig {
             start_with_windows: true,
             server_override: default_server_override(),
             use_custom_toast_app_id: true,
+            toast_balloon_fallback: true,
             capture_in_game_chat: true,
             skip_party_members: true,
             enable_recommendations: false,
@@ -765,6 +768,16 @@ struct LastMatchSummary {
     player_audits: Vec<LastMatchPlayerAudit>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct NotificationHealth {
+    shortcut_ok: bool,
+    shortcut_note: String,
+    global_toasts_enabled: Option<bool>,
+    app_enabled: Option<bool>,
+    last_delivery: String,
+    last_delivery_ok: Option<bool>,
+}
+
 struct AppState {
     status: String,
     is_scanning: bool,
@@ -789,6 +802,7 @@ struct AppState {
     notified_update_key: Option<String>,
     recommendations: RecommendationsState,
     recommendations_cache: Option<(String, Instant, Vec<RecommendedStreamer>, String)>,
+    notification_health: NotificationHealth,
 }
 
 fn set_toast(state: &Arc<Mutex<AppState>>, msg: impl Into<String>) {
@@ -6283,6 +6297,362 @@ fn merge_directories(local: &[DirectoryStreamer], remote: &[DirectoryStreamer]) 
     out
 }
 
+/// Strips Windows extended-length verbatim prefix (`\\?\`) so WinRT toast XML accepts local icon paths.
+#[cfg(any(windows, test))]
+fn clean_windows_path(path: &Path) -> String {
+    let raw = path.to_string_lossy().to_string();
+    if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{stripped}")
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        stripped.to_string()
+    } else {
+        raw
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToastAttemptStep {
+    CustomWithIcon,
+    CustomNoIcon,
+    PowerShellWithIcon,
+    PowerShellNoIcon,
+}
+
+/// Computes the ordered WinRT toast retry cascade and whether to proactively fire a Win32 tray balloon.
+#[cfg(any(windows, test))]
+fn decide_toast_cascade(
+    use_custom_app_id: bool,
+    custom_ready: bool,
+    global_toasts_enabled: Option<bool>,
+    app_enabled: Option<bool>,
+    balloon_fallback: bool,
+) -> (Vec<ToastAttemptStep>, bool) {
+    let mut steps = Vec::with_capacity(4);
+    if use_custom_app_id && custom_ready {
+        steps.push(ToastAttemptStep::CustomWithIcon);
+        steps.push(ToastAttemptStep::CustomNoIcon);
+    }
+    steps.push(ToastAttemptStep::PowerShellWithIcon);
+    steps.push(ToastAttemptStep::PowerShellNoIcon);
+    let os_muted = global_toasts_enabled == Some(false) || app_enabled == Some(false);
+    (steps, os_muted && balloon_fallback)
+}
+
+#[cfg(any(windows, test))]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WinGuid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+#[cfg(any(windows, test))]
+const PKEY_APP_USER_MODEL_ID_FMTID: WinGuid = WinGuid {
+    data1: 0x9F4C_2855,
+    data2: 0x9F79,
+    data3: 0x4B39,
+    data4: [0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3],
+};
+
+#[cfg(any(windows, test))]
+const PKEY_APP_USER_MODEL_ID_PID: u32 = 5;
+
+#[cfg(any(windows, test))]
+#[repr(C)]
+struct NotifyIconDataW {
+    cb_size: u32,
+    hwnd: isize,
+    u_id: u32,
+    u_flags: u32,
+    u_callback_message: u32,
+    h_icon: isize,
+    sz_tip: [u16; 128],
+    dw_state: u32,
+    dw_state_mask: u32,
+    sz_info: [u16; 256],
+    u_timeout_or_version: u32,
+    sz_info_title: [u16; 64],
+    dw_info_flags: u32,
+    guid_item: WinGuid,
+    h_balloon_icon: isize,
+}
+
+#[cfg(windows)]
+fn start_menu_shortcut_path() -> Option<PathBuf> {
+    let appdata = env::var_os("APPDATA").map(PathBuf::from)?;
+    Some(
+        appdata
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+            .join("Valorant Streamer Radar.lnk"),
+    )
+}
+
+/// Creates or refreshes `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Valorant Streamer Radar.lnk`
+/// with `System.AppUserModel.ID = ValorantStreamerRadar.App` via pure Win32 COM (zero PowerShell flash).
+#[cfg(windows)]
+fn ensure_start_menu_shortcut() -> Result<PathBuf> {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    #[repr(C)]
+    struct PropertyKey {
+        fmtid: WinGuid,
+        pid: u32,
+    }
+
+    #[repr(C)]
+    struct PropVariantLpWstr {
+        vt: u16,
+        reserved1: u16,
+        reserved2: u16,
+        reserved3: u16,
+        pwsz_val: *const u16,
+        pad: u64,
+    }
+
+    #[repr(C)]
+    struct ComObj {
+        vtbl: *const *const c_void,
+    }
+
+    const CLSID_SHELL_LINK: WinGuid = WinGuid {
+        data1: 0x0002_1401,
+        data2: 0x0000,
+        data3: 0x0000,
+        data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
+    const IID_ISHELL_LINK_W: WinGuid = WinGuid {
+        data1: 0x0002_14F9,
+        data2: 0x0000,
+        data3: 0x0000,
+        data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
+    const IID_IPROPERTY_STORE: WinGuid = WinGuid {
+        data1: 0x886D_8EEB,
+        data2: 0x8CF2,
+        data3: 0x4446,
+        data4: [0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99],
+    };
+    const IID_IPERSIST_FILE: WinGuid = WinGuid {
+        data1: 0x0000_010B,
+        data2: 0x0000,
+        data3: 0x0000,
+        data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const CLSCTX_INPROC_SERVER: u32 = 0x1;
+    const VT_LPWSTR: u16 = 31;
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
+        fn CoCreateInstance(
+            rclsid: *const WinGuid,
+            p_unk_outer: *mut c_void,
+            dw_cls_context: u32,
+            riid: *const WinGuid,
+            ppv: *mut *mut c_void,
+        ) -> i32;
+    }
+
+    type QueryInterfaceFn = unsafe extern "system" fn(*mut c_void, *const WinGuid, *mut *mut c_void) -> i32;
+    type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
+    type SetStrFn = unsafe extern "system" fn(*mut c_void, *const u16) -> i32;
+    type SetIconLocFn = unsafe extern "system" fn(*mut c_void, *const u16, i32) -> i32;
+    type SetValueFn = unsafe extern "system" fn(*mut c_void, *const PropertyKey, *const PropVariantLpWstr) -> i32;
+    type CommitFn = unsafe extern "system" fn(*mut c_void) -> i32;
+    type SaveFn = unsafe extern "system" fn(*mut c_void, *const u16, i32) -> i32;
+
+    let lnk_path = start_menu_shortcut_path().ok_or_else(|| anyhow!("APPDATA not set"))?;
+    if let Some(parent) = lnk_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let exe_path = env::current_exe()?;
+    let exe_str = clean_windows_path(&exe_path);
+    let work_dir = exe_path
+        .parent()
+        .map(clean_windows_path)
+        .unwrap_or_else(|| ".".to_string());
+
+    let to_wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let exe_w = to_wide(&exe_str);
+    let dir_w = to_wide(&work_dir);
+    let desc_w = to_wide("Valorant Streamer Radar — Post-Match Alerts");
+    let aumid_w = to_wide(CUSTOM_TOAST_APP_ID);
+    let lnk_w = to_wide(&clean_windows_path(&lnk_path));
+
+    unsafe {
+        let co_hr = CoInitializeEx(ptr::null_mut(), COINIT_APARTMENTTHREADED);
+        let should_uninit = co_hr == 0 || co_hr == 1;
+
+        let cleanup = |shell_link: *mut c_void, prop_store: *mut c_void, persist_file: *mut c_void| {
+            unsafe {
+                if !persist_file.is_null() {
+                    let release: ReleaseFn = std::mem::transmute(*(*(persist_file as *mut ComObj)).vtbl.add(2));
+                    release(persist_file);
+                }
+                if !prop_store.is_null() {
+                    let release: ReleaseFn = std::mem::transmute(*(*(prop_store as *mut ComObj)).vtbl.add(2));
+                    release(prop_store);
+                }
+                if !shell_link.is_null() {
+                    let release: ReleaseFn = std::mem::transmute(*(*(shell_link as *mut ComObj)).vtbl.add(2));
+                    release(shell_link);
+                }
+                if should_uninit {
+                    CoUninitialize();
+                }
+            }
+        };
+
+        let mut shell_link: *mut c_void = ptr::null_mut();
+        let hr = CoCreateInstance(
+            &CLSID_SHELL_LINK,
+            ptr::null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_ISHELL_LINK_W,
+            &mut shell_link,
+        );
+        if hr < 0 || shell_link.is_null() {
+            cleanup(shell_link, ptr::null_mut(), ptr::null_mut());
+            return Err(anyhow!("CoCreateInstance(CLSID_ShellLink) failed: 0x{:08X}", hr as u32));
+        }
+
+        let sl_vtbl = (*(shell_link as *mut ComObj)).vtbl;
+        let set_path: SetStrFn = std::mem::transmute(*sl_vtbl.add(20));
+        let set_dir: SetStrFn = std::mem::transmute(*sl_vtbl.add(9));
+        let set_desc: SetStrFn = std::mem::transmute(*sl_vtbl.add(7));
+        let set_icon: SetIconLocFn = std::mem::transmute(*sl_vtbl.add(17));
+        let qi: QueryInterfaceFn = std::mem::transmute(*sl_vtbl.add(0));
+
+        let _ = set_path(shell_link, exe_w.as_ptr());
+        let _ = set_dir(shell_link, dir_w.as_ptr());
+        let _ = set_desc(shell_link, desc_w.as_ptr());
+        let _ = set_icon(shell_link, exe_w.as_ptr(), 0);
+
+        let mut prop_store: *mut c_void = ptr::null_mut();
+        let hr_ps = qi(shell_link, &IID_IPROPERTY_STORE, &mut prop_store);
+        if hr_ps < 0 || prop_store.is_null() {
+            cleanup(shell_link, prop_store, ptr::null_mut());
+            return Err(anyhow!("QueryInterface(IPropertyStore) failed: 0x{:08X}", hr_ps as u32));
+        }
+
+        let ps_vtbl = (*(prop_store as *mut ComObj)).vtbl;
+        let set_value: SetValueFn = std::mem::transmute(*ps_vtbl.add(6));
+        let commit: CommitFn = std::mem::transmute(*ps_vtbl.add(7));
+
+        let pkey = PropertyKey {
+            fmtid: PKEY_APP_USER_MODEL_ID_FMTID,
+            pid: PKEY_APP_USER_MODEL_ID_PID,
+        };
+        let pv = PropVariantLpWstr {
+            vt: VT_LPWSTR,
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0,
+            pwsz_val: aumid_w.as_ptr(),
+            pad: 0,
+        };
+        let hr_sv = set_value(prop_store, &pkey, &pv);
+        if hr_sv < 0 {
+            cleanup(shell_link, prop_store, ptr::null_mut());
+            return Err(anyhow!("IPropertyStore::SetValue(AUMID) failed: 0x{:08X}", hr_sv as u32));
+        }
+        let hr_cm = commit(prop_store);
+        if hr_cm < 0 {
+            cleanup(shell_link, prop_store, ptr::null_mut());
+            return Err(anyhow!("IPropertyStore::Commit failed: 0x{:08X}", hr_cm as u32));
+        }
+
+        let mut persist_file: *mut c_void = ptr::null_mut();
+        let hr_pf = qi(shell_link, &IID_IPERSIST_FILE, &mut persist_file);
+        if hr_pf < 0 || persist_file.is_null() {
+            cleanup(shell_link, prop_store, persist_file);
+            return Err(anyhow!("QueryInterface(IPersistFile) failed: 0x{:08X}", hr_pf as u32));
+        }
+        let pf_vtbl = (*(persist_file as *mut ComObj)).vtbl;
+        let save: SaveFn = std::mem::transmute(*pf_vtbl.add(6));
+        let hr_save = save(persist_file, lnk_w.as_ptr(), 1);
+        cleanup(shell_link, prop_store, persist_file);
+        if hr_save < 0 {
+            return Err(anyhow!("IPersistFile::Save failed: 0x{:08X}", hr_save as u32));
+        }
+    }
+
+    Ok(lnk_path)
+}
+
+#[cfg(windows)]
+fn check_notification_health(use_custom_app_id: bool, previous_delivery: Option<(String, Option<bool>)>) -> NotificationHealth {
+    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+
+    let (shortcut_ok, shortcut_note) = match start_menu_shortcut_path() {
+        Some(p) if p.exists() => (true, "Installed".to_string()),
+        Some(_) => (false, "Missing — click Repair Shortcut".to_string()),
+        None => (false, "APPDATA unavailable".to_string()),
+    };
+
+    let noc_enabled: Option<u32> = hkcu
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings")
+        .ok()
+        .and_then(|k| k.get_value("NOC_GLOBAL_SETTING_TOASTS_ENABLED").ok());
+    let push_enabled: Option<u32> = hkcu
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\PushNotifications")
+        .ok()
+        .and_then(|k| k.get_value("ToastEnabled").ok());
+    let global_toasts_enabled = match (noc_enabled, push_enabled) {
+        (Some(0), _) | (_, Some(0)) => Some(false),
+        (Some(_), _) | (_, Some(_)) => Some(true),
+        _ => None,
+    };
+
+    let active_app_id = if use_custom_app_id {
+        CUSTOM_TOAST_APP_ID
+    } else {
+        r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"
+    };
+    let app_key_path = format!(r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\{active_app_id}");
+    let app_enabled: Option<bool> = hkcu
+        .open_subkey(&app_key_path)
+        .ok()
+        .and_then(|k| k.get_value::<u32, _>("Enabled").ok())
+        .map(|v| v != 0);
+
+    let (last_delivery, last_delivery_ok) = previous_delivery.unwrap_or_else(|| ("Not tested yet".to_string(), None));
+
+    NotificationHealth {
+        shortcut_ok,
+        shortcut_note,
+        global_toasts_enabled,
+        app_enabled,
+        last_delivery,
+        last_delivery_ok,
+    }
+}
+
+#[cfg(not(windows))]
+fn check_notification_health(_use_custom_app_id: bool, previous_delivery: Option<(String, Option<bool>)>) -> NotificationHealth {
+    let (last_delivery, last_delivery_ok) = previous_delivery.unwrap_or_else(|| ("Non-Windows build".to_string(), None));
+    NotificationHealth {
+        shortcut_ok: false,
+        shortcut_note: "Windows only".to_string(),
+        global_toasts_enabled: None,
+        app_enabled: None,
+        last_delivery,
+        last_delivery_ok,
+    }
+}
+
 #[cfg(windows)]
 fn register_toast_app_id(enable: bool) {
     #[link(name = "shell32")]
@@ -6301,6 +6671,11 @@ fn register_toast_app_id(enable: bool) {
         log(format!("SetCurrentProcessExplicitAppUserModelID returned HRESULT 0x{:08X}", hr as u32));
     }
 
+    match ensure_start_menu_shortcut() {
+        Ok(p) => log(format!("Start Menu shortcut ready: {}", p.display())),
+        Err(e) => log(format!("Start Menu shortcut creation failed: {e}")),
+    }
+
     use winreg::{enums::HKEY_CURRENT_USER, RegKey};
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let subkey = format!(r"Software\Classes\AppUserModelId\{CUSTOM_TOAST_APP_ID}");
@@ -6310,7 +6685,7 @@ fn register_toast_app_id(enable: bool) {
             let _ = key.set_value("IconBackgroundColor", &"0");
             let _ = key.set_value("ShowInSettings", &1u32);
             if let Some(icon_path) = ensure_toast_icon_file() {
-                let _ = key.set_value("IconUri", &icon_path.to_string_lossy().to_string());
+                let _ = key.set_value("IconUri", &clean_windows_path(&icon_path));
             }
             CUSTOM_APP_ID_READY.store(true, Ordering::Relaxed);
         }
@@ -6325,25 +6700,234 @@ fn register_toast_app_id(enable: bool) {
 fn register_toast_app_id(_enable: bool) {}
 
 #[cfg(windows)]
+fn open_windows_notification_settings() {
+    let _ = open::that("ms-settings:notifications");
+}
+
+#[cfg(not(windows))]
+fn open_windows_notification_settings() {
+    log("Open Windows Notification Settings (Windows only)".to_string());
+}
+
+/// Shows a classic Win32 `Shell_NotifyIconW` (`NIF_INFO`) system tray balloon notification with chime
+/// on a dedicated temporary hidden window so it never collides with `tray-icon` or lingers in the tray.
+#[cfg(windows)]
+fn show_win32_tray_balloon(title: String, body: String) -> bool {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    const NIM_ADD: u32 = 0x0000_0000;
+    const NIM_DELETE: u32 = 0x0000_0002;
+    const NIF_ICON: u32 = 0x0000_0002;
+    const NIF_TIP: u32 = 0x0000_0004;
+    const NIF_INFO: u32 = 0x0000_0010;
+    const NIIF_INFO: u32 = 0x0000_0001;
+    const IDI_APPLICATION: usize = 32512;
+    const MB_ICONASTERISK: u32 = 0x0000_0040;
+    const PM_REMOVE: u32 = 0x0001;
+
+    #[repr(C)]
+    struct Msg {
+        hwnd: isize,
+        message: u32,
+        w_param: usize,
+        l_param: isize,
+        time: u32,
+        pt_x: i32,
+        pt_y: i32,
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn Shell_NotifyIconW(dw_message: u32, lp_data: *mut NotifyIconDataW) -> i32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn CreateWindowExW(
+            dw_ex_style: u32,
+            lp_class_name: *const u16,
+            lp_window_name: *const u16,
+            dw_style: u32,
+            x: i32,
+            y: i32,
+            n_width: i32,
+            n_height: i32,
+            hwnd_parent: isize,
+            h_menu: isize,
+            h_instance: isize,
+            lp_param: *mut c_void,
+        ) -> isize;
+        fn DestroyWindow(hwnd: isize) -> i32;
+        fn LoadIconW(h_instance: isize, lp_icon_name: *const u16) -> isize;
+        fn MessageBeep(u_type: u32) -> i32;
+        fn PeekMessageW(lp_msg: *mut Msg, hwnd: isize, w_min: u32, w_max: u32, w_remove: u32) -> i32;
+        fn TranslateMessage(lp_msg: *const Msg) -> i32;
+        fn DispatchMessageW(lp_msg: *const Msg) -> isize;
+    }
+
+    let copy_wide = |dst: &mut [u16], text: &str| {
+        let max_chars = dst.len().saturating_sub(1);
+        for (i, ch) in text.encode_utf16().take(max_chars).enumerate() {
+            dst[i] = ch;
+        }
+        if !dst.is_empty() {
+            dst[dst.len() - 1] = 0;
+        }
+    };
+
+    let class_w: Vec<u16> = "STATIC\0".encode_utf16().collect();
+    let name_w: Vec<u16> = "ValorantRadarBalloon\0".encode_utf16().collect();
+
+    unsafe {
+        let hwnd = CreateWindowExW(
+            0,
+            class_w.as_ptr(),
+            name_w.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            ptr::null_mut(),
+        );
+        if hwnd == 0 {
+            log("Tray balloon failed: CreateWindowExW returned null".to_string());
+            return false;
+        }
+
+        let hicon = LoadIconW(0, IDI_APPLICATION as *const u16);
+        let mut nid = NotifyIconDataW {
+            cb_size: std::mem::size_of::<NotifyIconDataW>() as u32,
+            hwnd,
+            u_id: 9411,
+            u_flags: NIF_ICON | NIF_TIP | NIF_INFO,
+            u_callback_message: 0,
+            h_icon: hicon,
+            sz_tip: [0u16; 128],
+            dw_state: 0,
+            dw_state_mask: 0,
+            sz_info: [0u16; 256],
+            u_timeout_or_version: 10000,
+            sz_info_title: [0u16; 64],
+            dw_info_flags: NIIF_INFO,
+            guid_item: WinGuid {
+                data1: 0,
+                data2: 0,
+                data3: 0,
+                data4: [0u8; 8],
+            },
+            h_balloon_icon: 0,
+        };
+        copy_wide(&mut nid.sz_tip, "Valorant Streamer Radar");
+        copy_wide(&mut nid.sz_info_title, &title);
+        copy_wide(&mut nid.sz_info, &body);
+
+        let added = Shell_NotifyIconW(NIM_ADD, &mut nid) != 0;
+        let _ = MessageBeep(MB_ICONASTERISK);
+        if !added {
+            log("Tray balloon failed: Shell_NotifyIconW(NIM_ADD) returned FALSE".to_string());
+            let _ = DestroyWindow(hwnd);
+            return false;
+        }
+
+        // Keep temporary icon alive briefly so Windows renders the balloon, pumping messages cleanly.
+        let deadline = Instant::now() + Duration::from_secs(7);
+        let mut msg = Msg {
+            hwnd: 0,
+            message: 0,
+            w_param: 0,
+            l_param: 0,
+            time: 0,
+            pt_x: 0,
+            pt_y: 0,
+        };
+        while Instant::now() < deadline {
+            while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        let _ = Shell_NotifyIconW(NIM_DELETE, &mut nid);
+        let _ = DestroyWindow(hwnd);
+        true
+    }
+}
+
+fn record_notification_delivery(
+    state_opt: Option<&Arc<Mutex<AppState>>>,
+    ctx_opt: Option<&egui::Context>,
+    summary: String,
+    ok: bool,
+) {
+    if let Some(st) = state_opt {
+        let mut s = lock(st);
+        s.notification_health.last_delivery = summary;
+        s.notification_health.last_delivery_ok = Some(ok);
+    }
+    if let Some(ctx) = ctx_opt {
+        repaint(ctx);
+    }
+}
+
+#[cfg(windows)]
 fn send_windows_toast(
     title: String,
     line1: String,
     line2: String,
     click_url: Option<String>,
     use_custom_app_id: bool,
+    balloon_fallback: bool,
+    state_opt: Option<Arc<Mutex<AppState>>>,
+    ctx_opt: Option<egui::Context>,
 ) {
     std::thread::spawn(move || {
+        use std::ffi::c_void;
         use tauri_winrt_notification::{Duration as ToastDuration, IconCrop, Sound, Toast};
-        let icon_path = ensure_toast_icon_file();
-        let try_send = |app_id: &str| {
+
+        const COINIT_APARTMENTTHREADED: u32 = 0x2;
+        #[link(name = "ole32")]
+        extern "system" {
+            fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+            fn CoUninitialize();
+        }
+        let co_hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED) };
+        let should_uninit = co_hr == 0 || co_hr == 1;
+
+        let health = check_notification_health(use_custom_app_id, None);
+        let custom_ready = CUSTOM_APP_ID_READY.load(Ordering::Relaxed);
+        let (steps, proactive_balloon) = decide_toast_cascade(
+            use_custom_app_id,
+            custom_ready,
+            health.global_toasts_enabled,
+            health.app_enabled,
+            balloon_fallback,
+        );
+
+        let icon_clean = ensure_toast_icon_file().map(|p| clean_windows_path(&p));
+        let stamp = Local::now().format("%I:%M:%S %p").to_string();
+
+        let try_step = |step: ToastAttemptStep| -> std::result::Result<(), String> {
+            let (app_id, with_icon) = match step {
+                ToastAttemptStep::CustomWithIcon => (CUSTOM_TOAST_APP_ID, true),
+                ToastAttemptStep::CustomNoIcon => (CUSTOM_TOAST_APP_ID, false),
+                ToastAttemptStep::PowerShellWithIcon => (Toast::POWERSHELL_APP_ID, true),
+                ToastAttemptStep::PowerShellNoIcon => (Toast::POWERSHELL_APP_ID, false),
+            };
             let mut toast = Toast::new(app_id)
                 .title(&title)
                 .text1(&line1)
                 .text2(&line2)
                 .sound(Some(Sound::Default))
                 .duration(ToastDuration::Long);
-            if let Some(ref p) = icon_path {
-                toast = toast.icon(p, IconCrop::Square, "Valorant Streamer Radar");
+            if with_icon {
+                if let Some(ref p) = icon_clean {
+                    toast = toast.icon(Path::new(p), IconCrop::Square, "Valorant Streamer Radar");
+                }
             }
             if let Some(ref url) = click_url {
                 let url_owned = url.clone();
@@ -6352,32 +6936,79 @@ fn send_windows_toast(
                     Ok(())
                 });
             }
-            toast.show()
+            toast.show().map_err(|e| format!("{e}"))
         };
 
-        let prefer_custom = use_custom_app_id && CUSTOM_APP_ID_READY.load(Ordering::Relaxed);
-        if prefer_custom {
-            match try_send(CUSTOM_TOAST_APP_ID) {
-                Ok(()) => log(format!("Windows toast shown via {CUSTOM_TOAST_APP_ID}: {title}")),
+        let mut winrt_label: Option<String> = None;
+        let mut last_err = String::new();
+        for step in steps {
+            match try_step(step) {
+                Ok(()) => {
+                    let label = match step {
+                        ToastAttemptStep::CustomWithIcon => "WinRT Toast (Custom AUMID + icon)",
+                        ToastAttemptStep::CustomNoIcon => "WinRT Toast (Custom AUMID, no icon)",
+                        ToastAttemptStep::PowerShellWithIcon => "WinRT Toast (PowerShell fallback + icon)",
+                        ToastAttemptStep::PowerShellNoIcon => "WinRT Toast (PowerShell fallback, no icon)",
+                    };
+                    winrt_label = Some(label.to_string());
+                    log(format!("Notification sent via {label}: {title}"));
+                    break;
+                }
                 Err(e) => {
-                    log(format!("Custom AUMID toast failed ({e}); retrying with Windows PowerShell compatibility ID"));
-                    match try_send(Toast::POWERSHELL_APP_ID) {
-                        Ok(()) => log(format!("Windows toast shown via fallback PowerShell ID: {title}")),
-                        Err(e2) => log(format!("Windows toast fallback also failed: {e2}")),
-                    }
+                    log(format!("Notification step {:?} failed: {e}", step));
+                    last_err = e;
                 }
             }
-        } else {
-            match try_send(Toast::POWERSHELL_APP_ID) {
-                Ok(()) => log(format!("Windows toast shown via PowerShell compatibility ID: {title}")),
-                Err(e) => log(format!("Windows toast failed: {e}")),
+        }
+
+        if should_uninit {
+            unsafe { CoUninitialize() };
+        }
+
+        if let Some(label) = winrt_label {
+            if proactive_balloon {
+                let balloon_ok = show_win32_tray_balloon(short(&title, 60), short(&line1, 200));
+                let msg = if balloon_ok {
+                    format!("Windows reports toasts muted — Tray Balloon shown ({stamp})")
+                } else {
+                    format!("{label} returned Ok, but Windows mutes toasts ({stamp})")
+                };
+                record_notification_delivery(state_opt.as_ref(), ctx_opt.as_ref(), msg, balloon_ok);
+            } else {
+                record_notification_delivery(
+                    state_opt.as_ref(),
+                    ctx_opt.as_ref(),
+                    format!("{label} sent at {stamp}"),
+                    true,
+                );
             }
+        } else if balloon_fallback {
+            let balloon_ok = show_win32_tray_balloon(short(&title, 60), short(&line1, 200));
+            let msg = if balloon_ok {
+                format!("WinRT failed ({last_err}) — Tray Balloon shown ({stamp})")
+            } else {
+                format!("WinRT & Tray Balloon failed: {last_err} ({stamp})")
+            };
+            record_notification_delivery(state_opt.as_ref(), ctx_opt.as_ref(), msg, balloon_ok);
+        } else {
+            record_notification_delivery(
+                state_opt.as_ref(),
+                ctx_opt.as_ref(),
+                format!("WinRT failed (fallback OFF): {last_err} ({stamp})"),
+                false,
+            );
         }
     });
 }
 
 #[cfg(windows)]
-fn show_toast(entry: &StreamerEntry, use_custom_app_id: bool) {
+fn show_toast(
+    entry: &StreamerEntry,
+    use_custom_app_id: bool,
+    balloon_fallback: bool,
+    state_opt: Option<Arc<Mutex<AppState>>>,
+    ctx_opt: Option<egui::Context>,
+) {
     let relation = if entry.team_relation.is_empty() {
         String::new()
     } else {
@@ -6396,16 +7027,37 @@ fn show_toast(entry: &StreamerEntry, use_custom_app_id: bool) {
         "Click to open stream | link copied to clipboard".to_string(),
         Some(entry.url.clone()),
         use_custom_app_id,
+        balloon_fallback,
+        state_opt,
+        ctx_opt,
     );
 }
 
 #[cfg(not(windows))]
-fn show_toast(entry: &StreamerEntry, _use_custom_app_id: bool) {
+fn show_toast(
+    entry: &StreamerEntry,
+    _use_custom_app_id: bool,
+    _balloon_fallback: bool,
+    state_opt: Option<Arc<Mutex<AppState>>>,
+    ctx_opt: Option<egui::Context>,
+) {
     log(format!("LIVE: {} -> {}", entry.riot_id, entry.url));
+    let stamp = Local::now().format("%I:%M:%S %p").to_string();
+    record_notification_delivery(
+        state_opt.as_ref(),
+        ctx_opt.as_ref(),
+        format!("Logged live alert at {stamp} (non-Windows build)"),
+        true,
+    );
 }
 
 #[cfg(windows)]
-fn show_test_toast(use_custom_app_id: bool) {
+fn show_test_toast(
+    use_custom_app_id: bool,
+    balloon_fallback: bool,
+    state: &Arc<Mutex<AppState>>,
+    ctx: &egui::Context,
+) {
     let mode = if use_custom_app_id {
         "Custom App Branding"
     } else {
@@ -6414,15 +7066,61 @@ fn show_test_toast(use_custom_app_id: bool) {
     send_windows_toast(
         "Valorant Streamer Radar — Notifications Working!".to_string(),
         format!("Desktop popups are active ({mode})."),
-        "If Windows hides popups, check Focus Assist / Do Not Disturb.".to_string(),
+        "If Windows hides banners, check Focus Assist or click Test Tray Balloon.".to_string(),
         None,
         use_custom_app_id,
+        balloon_fallback,
+        Some(state.clone()),
+        Some(ctx.clone()),
     );
 }
 
 #[cfg(not(windows))]
-fn show_test_toast(_use_custom_app_id: bool) {
+fn show_test_toast(
+    _use_custom_app_id: bool,
+    _balloon_fallback: bool,
+    state: &Arc<Mutex<AppState>>,
+    ctx: &egui::Context,
+) {
     log("Test notification triggered (non-Windows build)".to_string());
+    let stamp = Local::now().format("%I:%M:%S %p").to_string();
+    record_notification_delivery(
+        Some(state),
+        Some(ctx),
+        format!("Test triggered at {stamp} (non-Windows build)"),
+        true,
+    );
+}
+
+#[cfg(windows)]
+fn trigger_test_tray_balloon(state: &Arc<Mutex<AppState>>, ctx: &egui::Context) {
+    let st = state.clone();
+    let cx = ctx.clone();
+    std::thread::spawn(move || {
+        let ok = show_win32_tray_balloon(
+            "Valorant Streamer Radar".to_string(),
+            "Tray balloon notifications are working! This fallback runs if Windows hides WinRT toasts.".to_string(),
+        );
+        let stamp = Local::now().format("%I:%M:%S %p").to_string();
+        let msg = if ok {
+            format!("Tray Balloon sent at {stamp}")
+        } else {
+            format!("Tray Balloon failed at {stamp} (check radar.log)")
+        };
+        record_notification_delivery(Some(&st), Some(&cx), msg, ok);
+    });
+}
+
+#[cfg(not(windows))]
+fn trigger_test_tray_balloon(state: &Arc<Mutex<AppState>>, ctx: &egui::Context) {
+    log("Test tray balloon triggered (non-Windows build)".to_string());
+    let stamp = Local::now().format("%I:%M:%S %p").to_string();
+    record_notification_delivery(
+        Some(state),
+        Some(ctx),
+        format!("Tray Balloon test triggered at {stamp} (non-Windows build)"),
+        true,
+    );
 }
 
 /// Returns true when a match is high-confidence enough to warrant a subtle tray icon ping/glow.
@@ -6439,6 +7137,7 @@ fn record_and_notify(
     entry: StreamerEntry,
     copy: bool,
     use_custom_app_id: bool,
+    balloon_fallback: bool,
 ) {
     let should_alert = !entry.confidence_tier.eq_ignore_ascii_case("Unverified");
     let trigger_new_alert = {
@@ -6479,7 +7178,13 @@ fn record_and_notify(
         }
     }
     if trigger_new_alert && should_alert {
-        show_toast(&entry, use_custom_app_id);
+        show_toast(
+            &entry,
+            use_custom_app_id,
+            balloon_fallback,
+            Some(state.clone()),
+            Some(ctx.clone()),
+        );
         if is_high_confidence_match(&entry) {
             trigger_tray_alert(&entry);
         }
@@ -7702,7 +8407,14 @@ async fn scan_last_match(
                     if should_copy {
                         copied_primary = true;
                     }
-                    record_and_notify(&state, &ctx, entry, should_copy, config.use_custom_toast_app_id);
+                    record_and_notify(
+                        &state,
+                        &ctx,
+                        entry,
+                        should_copy,
+                        config.use_custom_toast_app_id,
+                        config.toast_balloon_fallback,
+                    );
                     found += 1;
                 }
             }
@@ -9610,10 +10322,18 @@ impl StreamerApp {
         save_json("config.json", &self.cfg_draft);
         set_autostart(self.cfg_draft.start_with_windows);
         register_toast_app_id(self.cfg_draft.use_custom_toast_app_id);
+        let refreshed_health = {
+            let prev = lock(&self.state).notification_health.clone();
+            check_notification_health(
+                self.cfg_draft.use_custom_toast_app_id,
+                Some((prev.last_delivery, prev.last_delivery_ok)),
+            )
+        };
         *lock(&TWITCH_TOKEN) = None; // reset cached token if Twitch keys changed
         {
             let mut s = lock(&self.state);
             s.config = self.cfg_draft.clone();
+            s.notification_health = refreshed_health;
             if !s.config.enable_recommendations {
                 s.recommendations = RecommendationsState::Idle;
                 s.recommendations_cache = None;
@@ -11983,54 +12703,216 @@ impl StreamerApp {
                         "Start Silently with Windows",
                         "Launches minimized in the system tray at Windows logon (HKCU Run).",
                     );
-                    ui.add_space(8.0);
-                    if toggle_row(
-                        ui,
-                        &mut self.cfg_draft.use_custom_toast_app_id,
-                        "Custom App Notification Branding",
-                        "ON by default. Turn OFF to use Windows PowerShell compatibility mode if Windows 11 hides desktop toast popups.",
-                    ) {
-                        let enabled = self.cfg_draft.use_custom_toast_app_id;
-                        register_toast_app_id(enabled);
-                        {
-                            let mut s = lock(&self.state);
-                            s.config.use_custom_toast_app_id = enabled;
-                            save_json("config.json", &s.config);
-                        }
-                        ui.ctx().request_repaint();
-                    }
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        let test_btn = ui.add(
-                            egui::Button::new(
-                                RichText::new("Send Test Notification")
-                                    .font(font_semibold(12.5))
-                                    .color(ACCENT_PEARL),
-                            )
-                            .fill(BTN_SECONDARY)
-                            .stroke(Stroke::new(1.0, ACCENT_PINK))
-                            .corner_radius(CornerRadius::same(6))
-                            .min_size(egui::vec2(168.0, 30.0)),
-                        );
-                        if test_btn.clicked() {
-                            show_test_toast(self.cfg_draft.use_custom_toast_app_id);
-                            if let Some(proxy) = EVENT_LOOP_PROXY.get() {
-                                let _ = proxy.send_event(AppUserEvent::TriggerTrayAlert {
-                                    tooltip: "Valorant Streamer Radar — Test Notification".to_string(),
+                    ui.add_space(12.0);
+                    let notif_health = lock(&self.state).notification_health.clone();
+                    Frame::NONE
+                        .fill(Color32::from_rgb(7, 7, 10))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 92, 168, 95)))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(14))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Desktop Notifications & Diagnostics")
+                                        .font(font_bold(14.5))
+                                        .color(ACCENT_PEARL),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let (badge_txt, badge_color) = match notif_health.last_delivery_ok {
+                                        Some(true) => ("Last Test OK", LIVE_GREEN),
+                                        Some(false) => ("Action Needed", ENEMY_AMBER),
+                                        None => ("Not Tested", TEXT_MUTED),
+                                    };
+                                    ui.label(
+                                        RichText::new(badge_txt)
+                                            .font(font_semibold(11.5))
+                                            .color(badge_color),
+                                    );
                                 });
-                            }
-                            set_toast(
-                                &self.state,
-                                "Test notification sent! If no banner appeared, check Windows Focus Assist or turn OFF Custom Branding.",
-                            );
-                        }
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new("Verify Windows desktop popups & tray glow immediately.")
+                            });
+                            ui.add_space(3.0);
+                            ui.label(
+                                RichText::new(
+                                    "Uses Windows Start Menu shortcut + WinRT Toast notifications, with automatic Win32 Tray Balloon fallback if Windows hides banners.",
+                                )
                                 .color(TEXT_MUTED)
                                 .size(12.0),
-                        );
-                    });
+                            );
+                            ui.add_space(10.0);
+
+                            // Prominent primary action row
+                            ui.horizontal_wrapped(|ui| {
+                                if gradient_button(
+                                    ui,
+                                    "Send Test Notification",
+                                    egui::vec2(196.0, 36.0),
+                                    true,
+                                    13.0,
+                                )
+                                .clicked()
+                                {
+                                    show_test_toast(
+                                        self.cfg_draft.use_custom_toast_app_id,
+                                        self.cfg_draft.toast_balloon_fallback,
+                                        &self.state,
+                                        ui.ctx(),
+                                    );
+                                    if let Some(proxy) = EVENT_LOOP_PROXY.get() {
+                                        let _ = proxy.send_event(AppUserEvent::TriggerTrayAlert {
+                                            tooltip: "Valorant Streamer Radar — Test Notification".to_string(),
+                                        });
+                                    }
+                                    set_toast(
+                                        &self.state,
+                                        "Test notification sent! Check the status readout below.",
+                                    );
+                                }
+
+                                ui.add_space(6.0);
+                                let balloon_btn = ui.add(
+                                    egui::Button::new(
+                                        RichText::new("Test Tray Balloon")
+                                            .font(font_semibold(12.5))
+                                            .color(TEXT_PRIMARY),
+                                    )
+                                    .fill(BTN_SECONDARY)
+                                    .stroke(Stroke::new(1.0, CARD_BORDER))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(egui::vec2(138.0, 34.0)),
+                                );
+                                if balloon_btn.clicked() {
+                                    trigger_test_tray_balloon(&self.state, ui.ctx());
+                                    set_toast(&self.state, "Sending Win32 tray balloon notification...");
+                                }
+
+                                ui.add_space(6.0);
+                                let repair_btn = ui.add(
+                                    egui::Button::new(
+                                        RichText::new("Repair Shortcut")
+                                            .font(font_semibold(12.0))
+                                            .color(ACCENT_BLUSH),
+                                    )
+                                    .fill(BTN_SECONDARY)
+                                    .stroke(Stroke::new(1.0, CARD_BORDER))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(egui::vec2(120.0, 34.0)),
+                                );
+                                if repair_btn.clicked() {
+                                    register_toast_app_id(self.cfg_draft.use_custom_toast_app_id);
+                                    let prev = (
+                                        notif_health.last_delivery.clone(),
+                                        notif_health.last_delivery_ok,
+                                    );
+                                    let fresh = check_notification_health(
+                                        self.cfg_draft.use_custom_toast_app_id,
+                                        Some(prev),
+                                    );
+                                    lock(&self.state).notification_health = fresh;
+                                    set_toast(
+                                        &self.state,
+                                        "Start Menu shortcut & Windows App ID refreshed!",
+                                    );
+                                }
+
+                                ui.add_space(6.0);
+                                let os_btn = ui.add(
+                                    egui::Button::new(
+                                        RichText::new("Windows Settings")
+                                            .font(font_semibold(12.0))
+                                            .color(TEXT_MUTED),
+                                    )
+                                    .fill(BTN_SECONDARY)
+                                    .stroke(Stroke::new(1.0, CARD_BORDER))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(egui::vec2(126.0, 34.0)),
+                                );
+                                if os_btn.clicked() {
+                                    open_windows_notification_settings();
+                                }
+                            });
+
+                            ui.add_space(10.0);
+
+                            // Live Windows notification health readout
+                            let (shortcut_label, shortcut_color) = if notif_health.shortcut_ok {
+                                ("Installed", LIVE_GREEN)
+                            } else {
+                                (notif_health.shortcut_note.as_str(), ENEMY_AMBER)
+                            };
+                            let (global_label, global_color) = match notif_health.global_toasts_enabled {
+                                Some(true) => ("Enabled", LIVE_GREEN),
+                                Some(false) => ("Disabled in Windows Settings!", ERR_ROSE),
+                                None => ("Default / Unknown", TEXT_MUTED),
+                            };
+                            let (app_label, app_color) = match notif_health.app_enabled {
+                                Some(true) => ("Allowed", LIVE_GREEN),
+                                Some(false) => ("Muted for this App!", ERR_ROSE),
+                                None => ("Pending First Toast", TEXT_MUTED),
+                            };
+                            let delivery_color = match notif_health.last_delivery_ok {
+                                Some(true) => LIVE_GREEN,
+                                Some(false) => ERR_ROSE,
+                                None => TEXT_MUTED,
+                            };
+
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Start Menu Shortcut:").color(TEXT_MUTED).size(11.8));
+                                ui.label(RichText::new(shortcut_label).font(font_semibold(11.8)).color(shortcut_color));
+                                ui.label(RichText::new("  ·  ").color(CARD_BORDER).size(11.8));
+                                ui.label(RichText::new("Windows Toasts:").color(TEXT_MUTED).size(11.8));
+                                ui.label(RichText::new(global_label).font(font_semibold(11.8)).color(global_color));
+                                ui.label(RichText::new("  ·  ").color(CARD_BORDER).size(11.8));
+                                ui.label(RichText::new("App Permission:").color(TEXT_MUTED).size(11.8));
+                                ui.label(RichText::new(app_label).font(font_semibold(11.8)).color(app_color));
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Last Delivery:").color(TEXT_MUTED).size(11.8));
+                                ui.label(
+                                    RichText::new(&notif_health.last_delivery)
+                                        .font(font_semibold(11.8))
+                                        .color(delivery_color),
+                                );
+                            });
+
+                            ui.add_space(10.0);
+                            if toggle_row(
+                                ui,
+                                &mut self.cfg_draft.use_custom_toast_app_id,
+                                "Custom App Notification Branding",
+                                "ON by default. Turn OFF to use Windows PowerShell compatibility mode if Windows 11 hides desktop toast popups.",
+                            ) {
+                                let enabled = self.cfg_draft.use_custom_toast_app_id;
+                                register_toast_app_id(enabled);
+                                let fresh_health = {
+                                    let mut s = lock(&self.state);
+                                    s.config.use_custom_toast_app_id = enabled;
+                                    save_json("config.json", &s.config);
+                                    check_notification_health(
+                                        enabled,
+                                        Some((
+                                            s.notification_health.last_delivery.clone(),
+                                            s.notification_health.last_delivery_ok,
+                                        )),
+                                    )
+                                };
+                                lock(&self.state).notification_health = fresh_health;
+                                ui.ctx().request_repaint();
+                            }
+                            ui.add_space(8.0);
+                            if toggle_row(
+                                ui,
+                                &mut self.cfg_draft.toast_balloon_fallback,
+                                "Win32 Tray Balloon Fallback",
+                                "ON by default. Automatically displays a classic Windows tray balloon popup if WinRT toasts fail or are muted.",
+                            ) {
+                                let enabled = self.cfg_draft.toast_balloon_fallback;
+                                let mut s = lock(&self.state);
+                                s.config.toast_balloon_fallback = enabled;
+                                save_json("config.json", &s.config);
+                                ui.ctx().request_repaint();
+                            }
+                        });
                 });
 
             ui.add_space(12.0);
@@ -12808,6 +13690,7 @@ fn main() -> Result<()> {
     };
     set_autostart(config.start_with_windows);
     register_toast_app_id(config.use_custom_toast_app_id);
+    let initial_notif_health = check_notification_health(config.use_custom_toast_app_id, None);
 
     let saved_last_match: Option<LastMatchSummary> = load_json("last_match.json");
     let initial_last_match_id = saved_last_match.as_ref().map(|m| m.match_id.clone());
@@ -12836,6 +13719,7 @@ fn main() -> Result<()> {
         notified_update_key: None,
         recommendations: RecommendationsState::Idle,
         recommendations_cache: None,
+        notification_health: initial_notif_health,
     }));
 
     let tray_menu = Menu::new();
@@ -14082,6 +14966,59 @@ mod tests {
         assert_eq!(&png[12..16], b"IHDR");
         assert!(png.windows(4).any(|w| w == b"IDAT"));
         assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+    }
+
+    #[test]
+    fn test_windows_notification_cascade_paths_and_abi_structs() {
+        // 1. Verbatim path prefix stripping for WinRT Toast XML icon paths
+        assert_eq!(
+            clean_windows_path(Path::new(r"\\?\C:\Users\Test\toast_icon.png")),
+            r"C:\Users\Test\toast_icon.png"
+        );
+        assert_eq!(
+            clean_windows_path(Path::new(r"\\?\UNC\server\share\icon.png")),
+            r"\\server\share\icon.png"
+        );
+        assert_eq!(
+            clean_windows_path(Path::new(r"C:\Users\Test\toast_icon.png")),
+            r"C:\Users\Test\toast_icon.png"
+        );
+
+        // 2. Retry cascade order and proactive tray balloon trigger when OS mutes toasts
+        let (steps, proactive) = decide_toast_cascade(true, true, Some(true), Some(true), true);
+        assert_eq!(
+            steps,
+            vec![
+                ToastAttemptStep::CustomWithIcon,
+                ToastAttemptStep::CustomNoIcon,
+                ToastAttemptStep::PowerShellWithIcon,
+                ToastAttemptStep::PowerShellNoIcon,
+            ]
+        );
+        assert!(!proactive);
+
+        let (ps_steps, muted_proactive) = decide_toast_cascade(false, true, Some(false), None, true);
+        assert_eq!(
+            ps_steps,
+            vec![ToastAttemptStep::PowerShellWithIcon, ToastAttemptStep::PowerShellNoIcon]
+        );
+        assert!(muted_proactive);
+
+        let (_, fallback_off_proactive) = decide_toast_cascade(true, true, Some(false), Some(false), false);
+        assert!(!fallback_off_proactive);
+
+        // 3. PKEY_AppUserModel_ID GUID and NOTIFYICONDATAW ABI size on 64-bit targets
+        assert_eq!(PKEY_APP_USER_MODEL_ID_FMTID.data1, 0x9F4C_2855);
+        assert_eq!(PKEY_APP_USER_MODEL_ID_PID, 5);
+        assert_eq!(std::mem::size_of::<WinGuid>(), 16);
+        if std::mem::size_of::<usize>() == 8 {
+            assert_eq!(std::mem::size_of::<NotifyIconDataW>(), 976);
+        }
+
+        // 4. AppConfig legacy JSON without toast_balloon_fallback defaults to true
+        let legacy: AppConfig = serde_json::from_str("{}").expect("default AppConfig");
+        assert!(legacy.toast_balloon_fallback);
+        assert!(legacy.use_custom_toast_app_id);
     }
 }
 
